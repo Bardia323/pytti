@@ -76,18 +76,18 @@ def compute_optimal_cutouts(
     # Structured R3 modes converge much faster than i.i.d. Random
     samp_scale = 1.35 if (sampling == "Random") else 1.0
 
-    # Slight variance buffer when motion turnover is high (>20% fresh pixels/frame)
-    f = max(0.0, min(1.0, float(motion_turnover)))
-    motion_scale = 1.0 + 0.15 * max(0.0, min(1.0, (f - 0.15) / 0.45))
-
-    n_free = free_base * cov_scale * samp_scale * motion_scale
+    # Keep cutout count independent of live motion jitter and snap to fixed buckets
+    # so torch.compile(dynamic=False) NEVER triggers mid-run recompilations!
+    n_free = free_base * cov_scale * samp_scale
     total = int(round(n_anchors + n_free))
     total = max(lo_cap, min(hi_cap, total))
 
-    # Round cleanly (multiple of 4 for Kaleidoscope, multiple of 2 otherwise)
-    step = 4 if sampling == "Kaleidoscope 4-Way" else 2
-    total = max(lo_cap, int(round(total / step) * step))
-    return min(hi_cap, total)
+    buckets = (12, 16, 24, 32, 48, 64, 80, 96, 128)
+    best = min(buckets, key=lambda b: abs(b - total))
+    best = max(lo_cap, min(hi_cap, best))
+    if sampling == "Kaleidoscope 4-Way":
+        best = max(lo_cap, (best // 4) * 4)
+    return min(hi_cap, best)
 
 
 def measure_warp_turnover(grid=None, vis=None, stabilize=1.0):
