@@ -15,6 +15,7 @@ from pytti import format_input
 
 _ADAM_KERNEL = None
 _ADAM_KERNEL_BOUNDED = None
+_NESTEROV_KERNEL = None
 
 def _adam_update(p, g, m, v, lr, bc1, bc2_sqrt, beta1: float, beta2: float, eps: float):
     m.lerp_(g, 1 - beta1)
@@ -55,10 +56,11 @@ def _adam_dir(g, m, v, bc1: float, bc2_sqrt: float, beta1: float, beta2: float, 
     return u.clamp(-1, 1) if bounded else u
 
 class FastAdam(optim.Optimizer):
-    """torch.optim.Adam's update rule (no weight decay / amsgrad) as one compiled kernel per parameter:
-    a single pass over p, grad and both moments instead of torch's several (~4.0 -> ~1.6 ms per step
-    for a colour 768x1344 image). Learning-rate changes through param_groups work as usual; step-dependent
-    scalars live in device tensors so nothing recompiles. Differences vs torch Adam are float rounding."""
+    """torch.optim.Adam's update rule (no weight decay / amsgrad) as one fused kernel per parameter:
+    a single pass over p, grad and both moments (optionally fusing nan_to_num sanitization and
+    post-step parameter clamping via native float4 CUDA). Differences vs torch Adam are float rounding."""
+    _handles_sanitize = True
+
     def __init__(self, params, lr=1e-3, betas=(0.9, 0.999), eps=1e-8):
         super().__init__(params, dict(lr=lr, betas=betas, eps=eps))
         global _ADAM_KERNEL, _ADAM_KERNEL_BOUNDED
@@ -70,34 +72,85 @@ class FastAdam(optim.Optimizer):
 
     @torch.no_grad()
     def step(self, closure=None):
+        global _NESTEROV_KERNEL
+        from pytti._cuda_ops import get_ops as _get_cuda_ops
+        cuda_ops = _get_cuda_ops()
         loss = closure() if closure is not None else None
         for group in self.param_groups:
             b1, b2 = group["betas"]
+            multiscale = group.get("precond") == "multiscale"
+            sanitize = bool(group.get("sanitize", False))
+            bounded = bool(group.get("bounded", False))
+            lr_val = float(group["lr"])
+            eps_val = float(group["eps"])
+            if multiscale:
+                # Changes in crop content and camera moves make a long
+                # variance history stale. Retain per-entry palette scaling.
+                b2 = min(b2, 0.99)
             for p in group["params"]:
                 if p.grad is None:
                     continue
                 st = self.state[p]
                 mode = group.get("precond", "none")
-                if mode not in ("pyramid", "block") or p.dim() < 2 or min(p.shape[-2:]) < 32 \
-                        or not getattr(p, "_pytti_precond", True):
+                if not multiscale and (mode not in ("pyramid", "block") or p.dim() < 2
+                                       or min(p.shape[-2:]) < 32 or not getattr(p, "_pytti_precond", True)):
                     mode = "none"
                 if st and st.get("mode", "none") != mode:
                     st.clear()                                  # switched preconditioner: fresh moments
-                if mode != "none":
+                if mode in ("pyramid", "block"):
+                    if sanitize:
+                        torch.nan_to_num_(p.grad, nan=0.0, posinf=0.0, neginf=0.0)
                     self._precond_step(p, st, group, mode, b1, b2)
                     continue
                 if not st:
+                    if multiscale:
+                        st["mode"] = mode
                     st["step"] = 0
                     st["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                     st["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                 st["step"] += 1
                 t = st["step"]
-                self._lr.fill_(group["lr"])
-                self._bc1.fill_(1 - b1 ** t)
-                self._bc2.fill_(math.sqrt(1 - b2 ** t))
-                kernel = _ADAM_KERNEL_BOUNDED if group.get("bounded") else _ADAM_KERNEL
+                bc1_val = 1.0 - b1 ** (t + int(multiscale))
+                bc2_val = math.sqrt(1.0 - b2 ** t)
+                p_lr = lr_val * float(group.get("pallet_lr_scale", 1.0)) if getattr(p, "_pytti_pallet", False) else lr_val
+                value_plane = bool(multiscale and getattr(p, "_pytti_value", False))
+                # Vectorized float4 CUDA single-pass step: fuses sanitize + adam/nesterov + bounded + clamp!
+                if (
+                    cuda_ops is not None
+                    and not value_plane
+                    and p.is_cuda
+                    and p.dtype == torch.float32
+                    and p.is_contiguous()
+                    and p.grad.is_contiguous()
+                    and st["exp_avg"].is_contiguous()
+                    and st["exp_avg_sq"].is_contiguous()
+                ):
+                    clamp_cfg = getattr(p, "_pytti_clamp", None)
+                    c_mode, c_lo, c_hi = clamp_cfg if clamp_cfg is not None else (0, 0.0, 0.0)
+                    cuda_ops.fused_opt_step(
+                        p, p.grad, st["exp_avg"], st["exp_avg_sq"],
+                        p_lr, bc1_val, bc2_val, float(b1), float(b2), eps_val,
+                        multiscale, bounded, sanitize, int(c_mode), float(c_lo), float(c_hi),
+                    )
+                    if c_mode:
+                        p._pytti_clamped_ver = p._version
+                    continue
+                if sanitize:
+                    torch.nan_to_num_(p.grad, nan=0.0, posinf=0.0, neginf=0.0)
+                self._lr.fill_(p_lr)
+                self._bc1.fill_(bc1_val)
+                self._bc2.fill_(bc2_val)
+                if multiscale:
+                    if _NESTEROV_KERNEL is None:
+                        from pytti.multiscale import nesterov_update
+                        _NESTEROV_KERNEL = torch.compile(nesterov_update, dynamic=False)
+                    _NESTEROV_KERNEL(p, p.grad, st["exp_avg"], st["exp_avg_sq"], self._lr,
+                                     self._bc1, self._bc2, float(b1), float(b2), eps_val,
+                                     bounded, value_plane)
+                    continue
+                kernel = _ADAM_KERNEL_BOUNDED if bounded else _ADAM_KERNEL
                 kernel(p, p.grad, st["exp_avg"], st["exp_avg_sq"], self._lr, self._bc1, self._bc2,
-                       float(b1), float(b2), float(group["eps"]))
+                       float(b1), float(b2), eps_val)
         return loss
 
     def _precond_step(self, p, st, group, mode, b1, b2):

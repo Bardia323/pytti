@@ -132,3 +132,8 @@ dmypy.json
 */*.ckbt
 *.ckbt
 Pytti_6_Remote_(beta)_+_Local_(Oct_2024)_(SPEED_UP,_FASTER_&_SMARTER_IMAGE_ENCODING,_NEW_SAMPLING).ipynb
+
+# Local native CUDA / extension build caches
+_cuda_build/
+build_cutout/
+build_spherical/

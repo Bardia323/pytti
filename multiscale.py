@@ -1,0 +1,96 @@
+"""Precondition the CLIP branch before PyTTI's palette decoder backward."""
+import torch
+from torch.nn import functional as F
+
+
+def _merge_scales(fine, broad, strength):
+    """Adjust the broader update only when a neighborhood agrees on direction."""
+    if not strength:
+        return fine + broad
+
+    def local_mean(x):
+        return F.avg_pool2d(x, 3, stride=1, padding=1, count_include_pad=False)
+
+    # Dot the local mean vectors, then divide by the mean energy *before*
+    # averaging. Opposing pixels cancel in the numerator only. This keeps a
+    # noisy patch close to the fixed blend. One score serves all RGB channels.
+    dot = (local_mean(fine) * local_mean(broad)).sum(1, keepdim=True)
+    energy = local_mean((fine.square() + broad.square()).sum(1, keepdim=True))
+    agreement = (2 * dot / energy.clamp_min(1e-30)).clamp(-1, 1)
+    # The broadest signal passes through up to three merges. Limit the
+    # boost at each one and never reverse a conflicting update.
+    shift = 0.125 * agreement.clamp_min(0) + 0.75 * agreement.clamp_max(0)
+    return fine + broad * (1 + strength * shift)
+
+
+def _multiscale_gradient_raw(grad, adaptive: float = 0.0):
+    """Combine the original RGB gradient with progressively larger neighborhoods.
+
+    Equalize the scales in RGB together to keep chromatic relationships.
+    Keep the original norm relative to PyTTI's other losses. This processes
+    gradients only, never the generated pixels or the CLIP input. Adaptive
+    weighting ranges from zero (original fixed weights) to one.
+    """
+    g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
+    rms = g.square().mean().sqrt()
+    levels = [g]
+    for _ in range(3):
+        if min(levels[-1].shape[-2:]) < 16:
+            break
+        levels.append(F.avg_pool2d(levels[-1], 4, 4, ceil_mode=True))
+    if len(levels) == 1:
+        return grad
+    # Reconstruct coarse to fine. Cap the gain of nearly cancelled signals
+    # at the RMS ratio for spatially independent noise.
+    adaptive = max(0.0, min(1.0, float(adaptive)))
+    coarse = None
+    for k in range(len(levels) - 1, 0, -1):
+        field = levels[k]
+        gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(4**k)
+        contribution = field * (gain * (0.75**k))
+        coarse = contribution if coarse is None else _merge_scales(contribution, coarse, adaptive)
+        coarse = F.interpolate(coarse, size=levels[k-1].shape[-2:], mode='bilinear', align_corners=False)
+    mixed = _merge_scales(g, coarse, adaptive)
+    mixed.mul_(rms / mixed.square().mean().sqrt().clamp_min(1e-20))
+    return mixed.to(grad.dtype)
+
+
+_MS_COMPILED = None
+
+
+@torch.no_grad()
+def multiscale_gradient(grad, adaptive=0.0):
+    global _MS_COMPILED
+    adaptive = max(0.0, min(1.0, float(adaptive)))
+    if not grad.is_cuda:
+        return _multiscale_gradient_raw(grad, adaptive)
+    if _MS_COMPILED is None:
+        try:
+            _MS_COMPILED = torch.compile(_multiscale_gradient_raw, dynamic=False)
+        except Exception:
+            _MS_COMPILED = _multiscale_gradient_raw
+    if _MS_COMPILED is not _multiscale_gradient_raw:
+        try:
+            return _MS_COMPILED(grad, adaptive)
+        except Exception:
+            _MS_COMPILED = _multiscale_gradient_raw
+    return _multiscale_gradient_raw(grad, adaptive)
+
+
+def nesterov_update(p, g, m, v, lr, bc1, bc2_sqrt, beta1, beta2, eps, bounded, value_plane=False):
+    """Nesterov first-moment prediction, corrected for the extra lookahead."""
+    m.lerp_(g, 1 - beta1)
+    v.mul_(beta2).addcmul_(g, g, value=1 - beta2)
+    predicted = torch.lerp(m, g, 1 - beta1)
+    step = (predicted / bc1) / (v.sqrt() / bc2_sqrt + eps)
+    if value_plane:
+        # Project onto the interval between opposite neighbours on each
+        # axis. A monotone ramp or straight edge already lies inside both.
+        # Fold the residual into the bounded update, before quantization.
+        padded = F.pad(p[None, None], (1, 1, 1, 1), 'replicate')[0, 0]
+        left, right = padded[1:-1, :-2], padded[1:-1, 2:]
+        up, down = padded[:-2, 1:-1], padded[2:, 1:-1]
+        horizontal = p.clamp(torch.minimum(left, right), torch.maximum(left, right))
+        vertical = p.clamp(torch.minimum(up, down), torch.maximum(up, down))
+        step = step + 2.5 * (2 * p - horizontal - vertical)
+    p.sub_(lr * (step.clamp(-1, 1) if bounded else step))

@@ -1,0 +1,423 @@
+"""Square & expressive crop proposals for PyTTI. Resampling and augmentation stay in cell 2.15."""
+import math
+
+import torch
+import torch.nn.functional as F
+
+CUTOUT_MODES = (
+    "Random",
+    "Balanced",
+    "Radial Balanced",
+    "Soft Radial",
+    "Upright Tilt",
+    "Spiral Swirl",
+    "Foveated",
+    "Multi-Tier Pyramid",
+    "Bilateral Mirror",
+    "Kaleidoscope 4-Way",
+)
+
+ADAPTIVE_FOCUS_MODES = (
+    "Off",
+    "Disocclusion / New regions",
+    "Edges / High detail",
+    "Anti-neglect (flat regions)",
+    "Depth-stratified",
+)
+
+# Modes that use our structured sampler instead of legacy random cutouts.
+STRUCTURED_MODES = set(CUTOUT_MODES) - {"Random"}
+
+# Modes whose orientation is deliberately structured (skip random kornia/homography flips & rotations).
+ORIENTED_MODES = {
+    "Radial Balanced",
+    "Soft Radial",
+    "Upright Tilt",
+    "Spiral Swirl",
+    "Bilateral Mirror",
+    "Kaleidoscope 4-Way",
+}
+
+
+def balanced_boxes(count, width, height, resolution, power, padding, border, device,
+                   step_idx=None, native_detail=False, scale_mode="balanced"):
+    """Return (side, left, top) in image pixels, with an exact batch budget.
+
+    Use the fewest short-side squares that cover the frame, then sample
+    progressively across position and scale. Each model can take a prefix
+    of a shared batch. All randomness comes from the seeded torch generator.
+    """
+    short, long = min(width, height), max(width, height)
+    required = (long + short - 1) // short
+    anchors = min(count, required)
+    axis = torch.arange(anchors, device=device, dtype=torch.float32)
+    if count >= required:
+        start = (axis * ((long - short) / max(1, anchors - 1))).round()
+    else:
+        # Too few squares to span a panorama. Jitter one inside each strip.
+        start = (axis * (long / anchors) +
+                 torch.rand_like(axis) * (long / anchors - short)).round()
+    # Vary which end a model taking a short prefix sees first.
+    start = torch.where(torch.rand((), device=device) < 0.5, start, long - short - start)
+    zero = torch.zeros_like(start)
+    left, top = (start, zero) if width >= height else (zero, start)
+    full = torch.full_like(start, short)
+    if count == anchors:
+        return full, left, top
+
+    # Low-discrepancy R3 sequence in (x, y, scale).
+    # When step_idx is provided (Temporal R3), advance continuously across steps
+    # so consecutive steps tile (x, y, scale) without clumping.
+    n = count - anchors
+    i = torch.arange(n, device=device, dtype=torch.float32)
+    a = 0.8191725133961645
+    if step_idx is not None:
+        idx = i + float(int(step_idx) % 4096) * float(n)
+        u = torch.stack((idx * a, idx * a**2, idx * a**3))
+        u = (u + torch.rand_like(u) * (0.12 / math.sqrt(n))).remainder(1)
+    else:
+        u = torch.stack((i * a, i * a**2, i * a**3))
+        u = (u + torch.rand(3, 1, device=device)
+             + torch.rand_like(u) * (0.24 / math.sqrt(n))).remainder(1)
+
+    low_base = min(0.45, resolution / max(1, short)) if native_detail else min(0.45, max(0.30, resolution / max(1, short)))
+    low = max(0.10, low_base)
+
+    if scale_mode == "pyramid":
+        # Explicit multi-tier scale bands: 10% Macro, 30% Mid, 40% Detail, 20% Native 1:1
+        nat = max(0.10, min(0.45, resolution / max(1, short)))
+        frac = torch.empty(n, device=device, dtype=torch.float32)
+        n_mac = max(1, round(n * 0.10))
+        n_mid = max(1, round(n * 0.30))
+        n_det = max(1, round(n * 0.40))
+        n_nat = max(0, n - n_mac - n_mid - n_det)
+        s0 = 0
+        s1 = min(n, s0 + n_mac)
+        s2 = min(n, s1 + n_mid)
+        s3 = min(n, s2 + n_det)
+        if s1 > s0:
+            frac[s0:s1] = 0.78 + 0.20 * u[2, s0:s1]
+        if s2 > s1:
+            frac[s1:s2] = 0.46 + 0.32 * u[2, s1:s2]
+        if s3 > s2:
+            frac[s2:s3] = max(nat, 0.24) + max(0.05, 0.46 - max(nat, 0.24)) * u[2, s2:s3]
+        if n > s3:
+            frac[s3:n] = nat * (0.95 + 0.20 * u[2, s3:n])
+        # Permute tiers across batch indices so prefix slicing for multi-model still gets all tiers
+        perm = torch.randperm(n, device=device)
+        frac = frac[perm].clamp(nat, 0.98)
+        side = (short * frac).floor().clamp(1, short)
+    elif scale_mode == "foveated":
+        # Center-weighted foveated scale: small high-detail near center, broader framing at edges
+        r = torch.hypot((u[0] - 0.5) * 2.0, (u[1] - 0.5) * 2.0).clamp(0.0, 1.414) / 1.414
+        # Blend radius with R3 u[2] so every region still has some scale variety
+        t_scale = (0.65 * r + 0.35 * u[2]).clamp(0.0, 1.0)
+        side = (short * (low + (0.96 - low) * t_scale).pow(max(0.5, power * 0.9))).floor().clamp(1, short)
+    else:
+        side = (short * (low + (0.96 - low) * u[2]).pow(power)).floor().clamp(1, short)
+
+    def offset(coord, extent):
+        # Allow near-edge views to reach the boundary even with no padding.
+        # Only the user's requested padding permits going outside the image.
+        pad = min(round(extent * padding), extent)
+        margin = side.clamp(max=pad) if border != "clamp" else 0
+        spread = 0.12 * side + (pad if border == "clamp" else margin)
+        end = extent - side
+        pos = (coord * (end + 2 * spread) - spread).round()
+        return pos.clamp_min(0).minimum(end) if border == "clamp" else pos.maximum(-margin).minimum(end + margin)
+
+    return (torch.cat((full, side)), torch.cat((left, offset(u[0], width))),
+            torch.cat((top, offset(u[1], height))))
+
+
+def radial_transform(size, left, top, width, height, padding, border, padded=False,
+                     blend=1.0, angle_offset_deg=0.0):
+    """Balanced crop coordinates -> output-to-source affine maps for grid_sample.
+
+    The crop's up direction points away from the image center (optionally blended
+    toward upright via ``blend`` in [0, 1] and twisted by ``angle_offset_deg`` for
+    logarithmic spiral / swirl patterns).
+    """
+    cx, cy = left + size / 2, top + size / 2
+    dx, dy = cx - width / 2, cy - height / 2
+    radius = torch.hypot(dx, dy)
+    # The leading coverage squares and the exact center keep image orientation.
+    upright = (size >= min(width, height)) | (radius == 0)
+    r = radius.clamp_min(1e-8)
+    raw_angle = torch.atan2(dx, -dy)  # 0 at top center, +pi/2 at right, pi at bottom
+    if angle_offset_deg != 0.0:
+        raw_angle = raw_angle + math.radians(float(angle_offset_deg))
+    if blend < 1.0:
+        # Soft radial: upright in the inner core, smoothly rotating toward radial at periphery
+        r_norm = (radius / (0.5 * math.hypot(width, height))).clamp(0.0, 1.0)
+        eff_blend = float(max(0.0, min(1.0, blend))) * ((r_norm - 0.15) / 0.85).clamp(0.0, 1.0)
+        angle = raw_angle * eff_blend
+    else:
+        angle = raw_angle
+    cos = torch.where(upright, torch.ones_like(angle), torch.cos(angle))
+    sin = torch.where(upright, torch.zeros_like(angle), torch.sin(angle))
+
+    px, py = (0, 0) if border == 'clamp' else (
+        min(round(width * padding), width), min(round(height * padding), height))
+    # Keep centers on their rays. Shrink only if a rotated corner would
+    # cross the available image or its user-requested padding.
+    room = torch.minimum(torch.minimum(cx, width - cx) + px, torch.minimum(cy, height - cy) + py)
+    side = torch.minimum(size, 2 * room / (cos.abs() + sin.abs()).clamp_min(1e-6))
+    w, h = (width + 2 * px, height + 2 * py) if padded else (width, height)
+    theta = torch.stack((side * cos / w, -side * sin / w, 2 * dx / w,
+                         side * sin / h, side * cos / h, 2 * dy / h), 1).view(-1, 2, 3)
+    # Regional guidance and prompt masks use the original frame's coordinates.
+    return theta, side, cx - side / 2, cy - side / 2
+
+
+def _compute_importance_map(img, focus_mode, motion_ctx=None, grid_hw=48):
+    """Build a lightweight (grid_hw, grid_hw) non-negative importance map on GPU (<0.1 ms)."""
+    device = img.device
+    with torch.no_grad():
+        if focus_mode == "Disocclusion / New regions":
+            # Prefer explicit fractal visibility mask if present (1 - vis = newly revealed)
+            vis = (motion_ctx or {}).get("vis")
+            if torch.is_tensor(vis):
+                v = vis.float().to(device)
+                if v.dim() == 2:
+                    v = v[None, None]
+                elif v.dim() == 3:
+                    v = v[None, :1]
+                imp = (1.0 - F.interpolate(v, size=(grid_hw, grid_hw), mode="area")[0, 0]).clamp(0.0, 1.0)
+                return imp + 0.08
+            # Otherwise derive disocclusion + zoom-expansion map from the latest warp grid!
+            grid = (motion_ctx or {}).get("grid")
+            if torch.is_tensor(grid) and grid.dim() == 4 and grid.shape[-1] == 2:
+                g = grid[:1].float().to(device).permute(0, 3, 1, 2)  # (1, 2, H, W)
+                gs = F.interpolate(g, size=(grid_hw, grid_hw), mode="bilinear", align_corners=True)[0]
+                oob = ((gs[0].abs() > 0.98) | (gs[1].abs() > 0.98)).float()
+                # Local Jacobian expansion (areas stretched by zoom-in need fresh detail)
+                dx = gs[:, :, 1:] - gs[:, :, :-1]
+                dy = gs[:, 1:, :] - gs[:, :-1, :]
+                dx = F.pad(dx, (0, 1, 0, 0), mode="replicate")
+                dy = F.pad(dy, (0, 0, 0, 1), mode="replicate")
+                area = (dx[0] * dy[1] - dx[1] * dy[0]).abs()
+                med = area.median().clamp_min(1e-6)
+                stretch = (med / area.clamp_min(1e-6) - 1.0).clamp(0.0, 3.0) / 3.0
+                return (oob * 1.5 + stretch + 0.12).clamp_min(0.05)
+            # Fallback if no motion grid yet: slight center + edge bias (where 3D zoom stretches/enters)
+            lin = torch.linspace(-1, 1, grid_hw, device=device)
+            yy, xx = torch.meshgrid(lin, lin, indexing="ij")
+            r = torch.hypot(xx, yy).clamp(0, 1.414) / 1.414
+            return (1.0 - 0.6 * r + 0.5 * (r > 0.75).float()).clamp_min(0.1)
+
+        if focus_mode in ("Edges / High detail", "Anti-neglect (flat regions)"):
+            small = F.interpolate(img[:1].detach().float(), size=(grid_hw, grid_hw), mode="area")[0]
+            luma = (0.299 * small[0] + 0.587 * small[1] + 0.114 * small[2])[None, None]
+            gx = F.pad((luma[:, :, :, 1:] - luma[:, :, :, :-1]).abs(), (0, 1, 0, 0), mode="replicate")[0, 0]
+            gy = F.pad((luma[:, :, 1:, :] - luma[:, :, :-1, :]).abs(), (0, 0, 0, 1), mode="replicate")[0, 0]
+            grad = (gx + gy)
+            scale = grad.mean().clamp_min(1e-4)
+            norm_g = (grad / (scale * 2.0)).clamp(0.0, 2.0)
+            if focus_mode == "Edges / High detail":
+                return norm_g + 0.10
+            # Anti-neglect: higher weight where gradient/detail is flat or muddy
+            return (1.25 - norm_g.clamp(0.0, 1.0)) + 0.10
+
+        if focus_mode == "Depth-stratified":
+            depth = (motion_ctx or {}).get("depth")
+            if torch.is_tensor(depth):
+                d = depth.float().to(device)
+                if d.dim() == 2:
+                    d = d[None, None]
+                elif d.dim() == 3:
+                    d = d[None, :1]
+                ds = F.interpolate(d, size=(grid_hw, grid_hw), mode="area")[0, 0]
+                lo, hi = ds.min(), ds.max()
+                return ((ds - lo) / (hi - lo).clamp_min(1e-5)).clamp(0.0, 1.0)
+            # Fallback proxy when no depth map exists: vertical gradient (bottom = near, top = far)
+            lin = torch.linspace(1.0, 0.0, grid_hw, device=device)
+            return lin[:, None].expand(grid_hw, grid_hw)
+
+    return None
+
+
+def sample_structured_cutouts(
+    count, width, height, cut_size, power, padding, border, device,
+    mode="Radial Balanced",
+    input_img=None,
+    padded=False,
+    overview=False,
+    native_detail=False,
+    temporal_step=None,
+    aspect_jitter=0.0,
+    radial_blend=0.5,
+    spiral_angle=40.0,
+    adaptive_focus="Off",
+    adaptive_strength=0.4,
+    motion_ctx=None,
+):
+    """Unified structured cutout generator supporting all composition, orientation,
+    symmetry, aspect-jitter, and adaptive-focus patterns.
+
+    Returns ``(theta_2x3, size, offx, offy, scale_eff, skip_random_geom)`` where:
+      - ``theta_2x3`` is ``(count, 2, 3)`` affine mapping for ``grid_sample`` / ``trilinear_cutouts``
+      - ``size, offx, offy`` are pixel-space bounding info for regional guidance & prompt masks
+      - ``scale_eff`` is the effective downsample ratio ``(count,)`` for trilinear mip LOD
+      - ``skip_random_geom`` tells the caller whether to skip extra random flip/rotation homographies
+    """
+    short, long = min(width, height), max(width, height)
+    px, py = (0, 0) if border == "clamp" else (
+        min(round(width * padding), width), min(round(height * padding), height))
+    w_dom = (width + 2 * px) if padded else width
+    h_dom = (height + 2 * py) if padded else height
+
+    scale_mode = "pyramid" if mode == "Multi-Tier Pyramid" else ("foveated" if mode == "Foveated" else "balanced")
+    size, offx, offy = balanced_boxes(
+        count, width, height, cut_size, power, padding, border, device,
+        step_idx=temporal_step,
+        native_detail=(native_detail or mode == "Multi-Tier Pyramid"),
+        scale_mode=scale_mode,
+    )
+
+    n_anchors = min(count, (long + short - 1) // short)
+    n_free = max(0, count - n_anchors)
+
+    # 1) Adaptive spatial focus (Disocclusion, Edges, Anti-neglect, Depth-stratified)
+    if (adaptive_focus and adaptive_focus != "Off" and adaptive_strength > 0.0
+            and n_free > 0 and input_img is not None):
+        n_adapt = max(1, min(n_free, round(n_free * float(adaptive_strength))))
+        ghw = 48
+        imap = _compute_importance_map(input_img, adaptive_focus, motion_ctx=motion_ctx, grid_hw=ghw)
+        if imap is not None:
+            # Pick indices from the tail of the non-anchor crops so leading anchors stay intact
+            idx_start = count - n_adapt
+            if adaptive_focus == "Depth-stratified":
+                # Split into 3 depth bands (near=detail, mid=medium, far=broad)
+                flat_d = imap.reshape(-1)
+                q1 = torch.quantile(flat_d, 0.33)
+                q2 = torch.quantile(flat_d, 0.67)
+                bands = [
+                    (flat_d <= q1).float() + 1e-4,
+                    ((flat_d > q1) & (flat_d <= q2)).float() + 1e-4,
+                    (flat_d > q2).float() + 1e-4,
+                ]
+                band_scales = [(0.24, 0.45), (0.42, 0.68), (0.62, 0.94)]
+                per_b = [n_adapt // 3, n_adapt // 3, n_adapt - 2 * (n_adapt // 3)]
+                cur = idx_start
+                for b_w, (slo, shi), nb in zip(bands, band_scales, per_b):
+                    if nb <= 0:
+                        continue
+                    picks = torch.multinomial(b_w, nb, replacement=True)
+                    gy = (picks // ghw).float() + torch.rand(nb, device=device)
+                    gx = (picks % ghw).float() + torch.rand(nb, device=device)
+                    cx_a = (gx / ghw) * width
+                    cy_a = (gy / ghw) * height
+                    s_a = (short * (slo + (shi - slo) * torch.rand(nb, device=device))).floor().clamp(1, short)
+                    size[cur:cur + nb] = s_a
+                    offx[cur:cur + nb] = (cx_a - s_a / 2).clamp_min(-px).minimum(width - s_a + px)
+                    offy[cur:cur + nb] = (cy_a - s_a / 2).clamp_min(-py).minimum(height - s_a + py)
+                    cur += nb
+            else:
+                probs = imap.reshape(-1).clamp_min(1e-5)
+                picks = torch.multinomial(probs, n_adapt, replacement=True)
+                gy = (picks // ghw).float() + torch.rand(n_adapt, device=device)
+                gx = (picks % ghw).float() + torch.rand(n_adapt, device=device)
+                cx_a = (gx / ghw) * width
+                cy_a = (gy / ghw) * height
+                s_a = size[idx_start:count]
+                offx[idx_start:count] = (cx_a - s_a / 2).clamp_min(-px).minimum(width - s_a + px)
+                offy[idx_start:count] = (cy_a - s_a / 2).clamp_min(-py).minimum(height - s_a + py)
+
+    # 2) Symmetry patterns (Bilateral Mirror / Kaleidoscope 4-Way) on non-anchor centers
+    flip_x = torch.ones(count, device=device, dtype=torch.float32)
+    flip_y = torch.ones(count, device=device, dtype=torch.float32)
+    if mode == "Bilateral Mirror" and n_free >= 2:
+        half = n_free // 2
+        a0, a1 = n_anchors, n_anchors + half
+        b0, b1 = a1, a1 + half
+        size[b0:b1] = size[a0:a1]
+        offy[b0:b1] = offy[a0:a1]
+        offx[b0:b1] = width - (offx[a0:a1] + size[a0:a1])
+        flip_x[b0:b1] = -1.0
+    elif mode == "Kaleidoscope 4-Way" and n_free >= 4:
+        q = n_free // 4
+        s_base = size[n_anchors:n_anchors + q]
+        x_base = offx[n_anchors:n_anchors + q]
+        y_base = offy[n_anchors:n_anchors + q]
+        # Q2: horizontal mirror
+        i1, i2, i3 = n_anchors + q, n_anchors + 2 * q, n_anchors + 3 * q
+        size[i1:i2] = s_base; offx[i1:i2] = width - (x_base + s_base); offy[i1:i2] = y_base; flip_x[i1:i2] = -1.0
+        # Q3: vertical mirror
+        size[i2:i3] = s_base; offx[i2:i3] = x_base; offy[i2:i3] = height - (y_base + s_base); flip_y[i2:i3] = -1.0
+        # Q4: 180-deg mirror
+        size[i3:i3 + q] = s_base
+        offx[i3:i3 + q] = width - (x_base + s_base)
+        offy[i3:i3 + q] = height - (y_base + s_base)
+        flip_x[i3:i3 + q] = -1.0; flip_y[i3:i3 + q] = -1.0
+
+    # 3) Orientation transform -> theta (count, 2, 3)
+    if mode == "Radial Balanced":
+        theta, size, offx, offy = radial_transform(
+            size, offx, offy, width, height, padding, border, padded=padded, blend=1.0, angle_offset_deg=0.0)
+    elif mode == "Soft Radial":
+        theta, size, offx, offy = radial_transform(
+            size, offx, offy, width, height, padding, border, padded=padded, blend=float(radial_blend), angle_offset_deg=0.0)
+    elif mode == "Spiral Swirl":
+        theta, size, offx, offy = radial_transform(
+            size, offx, offy, width, height, padding, border, padded=padded, blend=1.0, angle_offset_deg=float(spiral_angle))
+    elif mode == "Upright Tilt":
+        cx, cy = offx + size / 2, offy + size / 2
+        dx, dy = cx - width / 2, cy - height / 2
+        upright = size >= short
+        tilt = (torch.rand(count, device=device) * 2.0 - 1.0) * math.radians(16.0)
+        cos = torch.where(upright, torch.ones_like(tilt), torch.cos(tilt))
+        sin = torch.where(upright, torch.zeros_like(tilt), torch.sin(tilt))
+        room = torch.minimum(torch.minimum(cx, width - cx) + px, torch.minimum(cy, height - cy) + py)
+        size = torch.minimum(size, 2 * room / (cos.abs() + sin.abs()).clamp_min(1e-6))
+        offx, offy = cx - size / 2, cy - size / 2
+        theta = torch.stack((size * cos / w_dom, -size * sin / w_dom, 2 * dx / w_dom,
+                             size * sin / h_dom, size * cos / h_dom, 2 * dy / h_dom), 1).view(-1, 2, 3)
+    else:
+        cx, cy = offx + size / 2, offy + size / 2
+        dx, dy = cx - width / 2, cy - height / 2
+        theta = torch.zeros(count, 2, 3, device=device, dtype=torch.float32)
+        theta[:, 0, 0] = (size / w_dom) * flip_x
+        theta[:, 1, 1] = (size / h_dom) * flip_y
+        theta[:, 0, 2] = 2 * dx / w_dom
+        theta[:, 1, 2] = 2 * dy / h_dom
+
+    # 4) Anisotropic / aspect-ratio jitter (scales X and Y axes inversely to preserve crop area)
+    aj = float(max(0.0, min(0.45, aspect_jitter)))
+    if aj > 0.0 and n_free > 0:
+        log_r = (torch.rand(count, device=device) * 2.0 - 1.0) * math.log(1.0 + aj)
+        # Keep leading anchors square
+        log_r[:n_anchors] = 0.0
+        ax = log_r.exp()
+        ay = (-log_r).exp()
+        theta[:, 0, 0] = theta[:, 0, 0] * ax
+        theta[:, 1, 0] = theta[:, 1, 0] * ax
+        theta[:, 0, 1] = theta[:, 0, 1] * ay
+        theta[:, 1, 1] = theta[:, 1, 1] * ay
+
+    scale_eff = size / float(cut_size)
+
+    # 5) Full-frame overview anchors (replace first 1-2 anchor cuts with true full-frame views)
+    if overview and count >= 2:
+        n_ov = 2 if count >= 6 else 1
+        # Cut 0: exact full frame (0..W, 0..H)
+        theta[0] = 0.0
+        theta[0, 0, 0] = width / float(w_dom)
+        theta[0, 1, 1] = height / float(h_dom)
+        size[0] = float(short)
+        offx[0] = 0.0
+        offy[0] = 0.0
+        scale_eff[0] = float(max(width, height)) / float(cut_size)
+        if n_ov >= 2:
+            # Cut 1: slightly wider context full frame (respects border/padding)
+            ctx_mul = 1.0 + (0.12 * min(1.0, float(padding)) if border != "clamp" else 0.0)
+            theta[1] = 0.0
+            theta[1, 0, 0] = (width * ctx_mul) / float(w_dom)
+            theta[1, 1, 1] = (height * ctx_mul) / float(h_dom)
+            size[1] = float(short)
+            offx[1] = 0.0
+            offy[1] = 0.0
+            scale_eff[1] = float(max(width, height) * ctx_mul) / float(cut_size)
+
+    skip_random_geom = mode in ORIENTED_MODES
+    return theta, size, offx, offy, scale_eff, skip_random_geom

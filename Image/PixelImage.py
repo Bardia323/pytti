@@ -58,7 +58,56 @@ def _cont_blend(pallet, floors, ceils, fracs, tensor):
     fracs = fracs.unsqueeze(-1).unsqueeze(-1)
     return ((pallet[floors] * (1 - fracs) + pallet[ceils] * fracs) * weights).sum(dim=2)
 
+def _smax_bwd(x, gx):
+    return x * (gx - (x * gx).sum(dim=0, keepdim=True))
+_smax_bwd._dynamic = True
+
+
+class _FastPalletNorm(torch.autograd.Function):
+    """Transpose-free palette normalization loss: stays in (n_pallets, H*W) layout using cuBLAS
+    instead of copying an (H*W, n_pallets) transpose every step. Exact match to _pallet_loss_raw,
+    2.5-3x faster, works for any palette count, and NaN-safe when a channel has zero variance."""
+    @staticmethod
+    def forward(ctx, tensor):
+        shape = tensor.shape
+        n = shape[0]
+        x = F.softmax(tensor.reshape(n, -1), dim=0)
+        N = float(x.shape[1])
+        mu = x.mean(dim=1)
+        xc = x - mu[:, None]
+        A = xc @ xc.T
+        sigma0 = (A.diagonal() / max(1.0, N - 1.0)).clamp_min(0.0).sqrt()
+        sigma = sigma0 + 1e-8
+        S = A / (sigma[:, None] * sigma[None, :] * N)
+        off = S - torch.diag(S.diagonal())
+        loss = off.mean() + (sigma * N).reciprocal().mean()
+        ctx.save_for_backward(x, xc, sigma0, sigma, off)
+        ctx.shape = shape
+        return loss
+
+    @staticmethod
+    def backward(ctx, go):
+        x, xc, sigma0, sigma, off = ctx.saved_tensors
+        shape = ctx.shape
+        n, HW = x.shape
+        N = float(HW)
+        eye = torch.eye(n, device=x.device, dtype=x.dtype)
+        Q = (1.0 - eye) / (n * n * N * sigma[:, None] * sigma[None, :])
+        dsig = -2.0 / (n * n) * off.sum(1) / sigma - 1.0 / (n * N * sigma * sigma)
+        denom = max(1.0, N - 1.0) * sigma0
+        h = torch.where(sigma0 > 1e-12, dsig * go / denom.clamp_min(1e-12), torch.zeros_like(sigma0))
+        M = 2.0 * Q * go + torch.diag(h)
+        gx = M @ xc
+        gt = _fused(_smax_bwd, x, gx) if x.is_cuda else _smax_bwd(x, gx)
+        return gt.view(shape)
+
+
 def _pallet_loss_raw(tensor, n_pallets):
+    if tensor.dtype == torch.float32 and tensor.shape[0] == n_pallets:
+        fast = _fast("norm", tensor)
+        if fast is not None:
+            return fast
+        return _FastPalletNorm.apply(tensor)
     tensor = tensor.movedim(0, -1).contiguous().view(-1, n_pallets)
     tensor = F.softmax(tensor, dim=-1)
     N, n = tensor.shape
@@ -176,6 +225,10 @@ def _fast(name, *args):
         return None
     try:
         from pytti.Image import _palette_kernels as K
+        if name == "decode":
+            if not K.supported(args[2], args[0]):
+                return None
+            return K.fast_decode(*args)
         if not K.supported(args[-1] if name == "blend" else args[0], args[0] if name == "blend" else None):
             return None
         return K.cont_blend(*args) if name == "blend" else K.pallet_norm_loss(*args)
@@ -194,7 +247,7 @@ def _fused(fn, *args):
     c = _FUSED.get(fn)
     if c is None:
         try:
-            c = torch.compile(fn, dynamic=False)     # one static compile per image size
+            c = torch.compile(fn, dynamic=getattr(fn, "_dynamic", False))
         except Exception:
             c = fn
         _FUSED[fn] = c
@@ -216,9 +269,7 @@ class PalletLoss(nn.Module):
 
     def forward(self, input):
         if isinstance(input, PixelImage):
-            loss_raw = _fast("norm", input.tensor)
-            if loss_raw is None:
-                loss_raw = _fused(_pallet_loss_raw, input.tensor, self.n_pallets)
+            loss_raw = _pallet_loss_raw(input.tensor, self.n_pallets)
             return loss_raw * self.weight, loss_raw
         else:
             return 0, 0
@@ -240,6 +291,13 @@ class HdrLoss(nn.Module):
     # green: over a long run with prompts that darken the image, the palettes drift to green. Same loss value either
     # way; only the direction of the push differs. Class attribute (cell 2.15 `hdr_keeps_hue`).
     keep_hue = False
+    # keep_luma: each entry is held at its level's LUMINANCE as shown (after gamma) instead of at that luma-weighted
+    # length sqrt(sum w c^2). The two agree for greys only: at the same length a saturated colour is darker (pure
+    # red has 55% of grey's luminance, blue 34%), so as CLIP saturates the palettes the picture darkens although this
+    # loss is satisfied (the user's run, diffusion off: chroma 0.17 -> 0.36 and brightness 0.48 -> 0.36 in 96 frames
+    # while the pixels' levels ROSE). With keep_hue an entry that cannot get brighter at its hue (a channel at 1) is
+    # pushed toward white instead, as a bright saturated colour is in a photograph. Cell 2.15 `hdr_keeps_brightness`.
+    keep_luma = False
 
     def __init__(self, pallet_size, n_pallets, gamma=2.5, weight=0.15, device=DEVICE):
         super().__init__()
@@ -251,12 +309,21 @@ class HdrLoss(nn.Module):
         if isinstance(input, PixelImage):
             pallet = input.sort_pallet()
             magic_color = luma_weights(pallet)
-            color_norms = torch.linalg.vector_norm(pallet * magic_color.sqrt(), dim=-1)
+            if self.keep_luma:
+                g = float(getattr(input, "current_gamma", 1.0) or 1.0)
+                shown = pallet.clamp(1e-6, 1).pow(g) if g != 1.0 else pallet.clamp(0, 1)
+                color_norms = (shown * magic_color).sum(-1).clamp_min(1e-8).pow(1.0 / g)   # a grey: its length, as below
+            else:
+                color_norms = torch.linalg.vector_norm(pallet * magic_color.sqrt(), dim=-1)
             if self.keep_hue:
                 # same value; the gradient reaches the palette only through each colour's length (radial = a pure
                 # brightness change of that colour)
                 with torch.no_grad():
                     u = pallet / pallet.norm(dim=-1, keepdim=True).clamp_min(1e-6)
+                    if self.keep_luma:                   # out of room at this hue and still too dark: toward white
+                        stuck = (pallet.max(dim=-1, keepdim=True).values >= 0.98) & (color_norms < self.comp).unsqueeze(-1)
+                        white = (1.0 - pallet).clamp_min(0)
+                        u = torch.where(stuck, white / white.norm(dim=-1, keepdim=True).clamp_min(1e-6), u)
                 r = (pallet * u).sum(-1)
                 color_norms = color_norms.detach() * r / r.detach().clamp_min(1e-6)
             loss_raw = F.mse_loss(color_norms, self.comp)
@@ -307,13 +374,17 @@ class PixelImage(DifferentiableImage):
         # Initialize palette with gamma=1 (no correction) initially
         pallet = torch.linspace(0, self.pallet_inertia, pallet_size).view(pallet_size, 1, 1).repeat(1, n_pallets, 3)
         self.pallet = nn.Parameter(pallet.to(device, dtype=torch.float32))  # Use float32 for stability
+        self.pallet._pytti_pallet = True
         self.pallet_size = pallet_size
         self.n_pallets = n_pallets
         self.value = nn.Parameter(torch.zeros(height, width, dtype=torch.float32, device=device))
+        self.value._pytti_value = True  # spatial brightness plane for the multiscale optimizer
+        self.value._pytti_clamp = (2, 0.0, 1.0)
         self.tensor = nn.Parameter(torch.zeros(n_pallets, height, width, dtype=torch.float32, device=device))
         # palette-choice scores need per-element Adam: a block / pyramid step size would starve the palettes that are
         # losing (tiny gradients) and let one palette take over the image
         self.tensor._pytti_precond = False
+        self.tensor._pytti_clamp = (1, 0.0, 0.0)
         self.output_axes = ('n', 's', 'y', 'x')
         self.latent_strength = 0.1
         self.scale = scale
@@ -553,8 +624,16 @@ class PixelImage(DifferentiableImage):
         gamma_corrected_pallet = pallet
         logits = self.tensor
         if self.current_gamma != 1.0:
-            # Apply gamma correction to palette values
-            gamma_corrected_pallet = pallet.pow(self.current_gamma)
+            # Apply gamma correction to palette values; clamp > 0 when gamma < 1 so
+            # black entries do not produce infinite/NaN gradients in pow().
+            base_pallet = pallet.clamp_min(1e-6) if self.current_gamma < 1.0 else pallet
+            gamma_corrected_pallet = base_pallet.pow(self.current_gamma)
+
+        out = _fast("decode", gamma_corrected_pallet, self.value, logits)
+        if out is not None:
+            if out.shape[-2:] != (height, width):      # pixel_size > 1: upscale (nearest)
+                out = F.interpolate(out, size=(height, width), mode='nearest')
+            return out
 
         # Brightness values of pixels
         values = self.value.clamp(0, 1) * (self.pallet_size - 1)
@@ -628,12 +707,32 @@ class PixelImage(DifferentiableImage):
             self.current_gamma = min(self.current_gamma + self.gamma_step, self.target_gamma)
             if self.hdr_loss is not None:
                 self.hdr_loss.gamma = self.current_gamma
-        # in place (the old clamp-then-copy made two passes over ~n_pallets*H*W values each step)
+        # in place (the old clamp-then-copy made two passes over ~n_pallets*H*W values each step);
+        # skip when FastAdam already fused the exact same clamp into the optimizer update pass.
         self.pallet.clamp_(0, self.pallet_inertia)
+        if getattr(self, "chroma_guard", True) and not self.auto_colour and not self.use_pallet_target:
+            with torch.no_grad():
+                inv_in = 1.0 / max(1e-6, float(self.pallet_inertia))
+                c = self.pallet * inv_in
+                y = (c[..., 0:1] * 0.299 + c[..., 1:2] * 0.587 + c[..., 2:3] * 0.114)
+                cmax = c.max(dim=-1, keepdim=True).values
+                cmin = c.min(dim=-1, keepdim=True).values
+                chroma = cmax - cmin
+                max_c = float(getattr(self, "max_chroma", 0.72))
+                cap = torch.minimum(2.2 * y + 0.08, 2.2 * (1.0 - y) + 0.08).clamp(max=max_c)
+                excess = (chroma - cap).clamp_min(0.0)
+                pull = (excess / chroma.clamp_min(1e-6)) * 0.12
+                self.pallet.copy_((c + pull * (y - c)).clamp(0.0, 1.0) * float(self.pallet_inertia))
         if self.auto_colour:
             self._project_state()
-        self.value.clamp_(0, 1)
-        self.tensor.clamp_(min=0)
+        if getattr(self.value, "_pytti_clamped_ver", None) == self.value._version:
+            self.value._pytti_clamped_ver = None
+        else:
+            self.value.clamp_(0, 1)
+        if getattr(self.tensor, "_pytti_clamped_ver", None) == self.tensor._version:
+            self.tensor._pytti_clamped_ver = None
+        else:
+            self.tensor.clamp_(min=0)
 
     def encode_image_old(self, pil_image, smart_encode=True, device=DEVICE):
         width, height = self.image_shape
@@ -658,93 +757,99 @@ class PixelImage(DifferentiableImage):
             if self.hdr_loss is not None:
                 self.hdr_loss.set_weight(before_weight)
 
+    @torch.no_grad()
     def encode_image(self, pil_image, smart_encode=True, device=DEVICE, saturation=1.0):
-      if self.auto_colour:
-          return self._encode_image_auto(pil_image, saturation)
-      width, height = self.image_shape
+        """The picture as palettes + per-pixel palette choice, so that decode_tensor() shows it as it is.
 
-      scale = self.scale
-      color_ref = pil_image.resize((width // scale, height // scale), Image.LANCZOS)
-      color_ref = TF.to_tensor(color_ref).to(device)
+        How the image is drawn: a pixel's row in the palette table is its brightness level, round(luma * (levels-1));
+        its column is the palette it picked; every column is sorted by brightness first (sort_pallet), and the
+        colours go through the gamma. The old encoder ran a separate k-means per brightness level, which broke on
+        all three: it binned pixels with floor() while decode uses round() (half of them read their colour from the
+        next level's unrelated clusters), a column held unrelated colours from level to level, so the sort moved
+        saturated ones to other rows, and the gamma wasn't undone. The start frame came out with scrambled, greyed
+        hues (PSNR ~20 dB against the init image) until the optimizer had repainted it.
 
-      # All operations below are done without tracking gradients
-      with torch.no_grad():
-          # Step 1: Compute grayscale values (self.value)
-          magic_color = torch.tensor([0.299, 0.587, 0.114], device=device).view(3, 1, 1)
-          value_ref = (color_ref * magic_color).sum(dim=0)
-          self.value.copy_(value_ref)
-
-          # Step 2: Quantize self.value into pallet_size levels
-          pallet_size = self.pallet_size
-          n_pallets = self.n_pallets
-          # quantize by TRUE luma (decode indexes the palette by true luma, not value/max);
-          # also avoids a divide-by-zero on all-black images
-          value_quantized = (self.value.clamp(0, 1) * (pallet_size - 1)).long()
-          value_quantized = value_quantized.clamp(0, pallet_size - 1)
-
-          # Step 3: Compute normalized colors
-          epsilon = 1e-6
-          normalized_color = color_ref / (self.value.unsqueeze(0) + epsilon)
-
-          # Prepare data for clustering
-          normalized_color = normalized_color.permute(1, 2, 0).contiguous()  # H x W x 3
-          normalized_color = normalized_color.view(-1, 3)
-          value_quantized_flat = value_quantized.view(-1)
-
-          # Prefill a grayscale brightness ramp so EVERY level is populated and brightness-monotonic.
-          # Empty levels left at 0 make sort_pallet reorder rows and scramble colours (esp. reds).
-          _ramp = (torch.arange(pallet_size, device=device, dtype=self.pallet.dtype)
-                   / max(1, pallet_size - 1) * self.pallet_inertia).view(pallet_size, 1, 1)
-          new_pallet = _ramp.repeat(1, n_pallets, 3).contiguous()
-          new_tensor = torch.zeros_like(self.tensor)
-
-          # Step 4: Cluster colors per brightness level
-          from sklearn.cluster import KMeans
-          for i in range(pallet_size):
-              mask = (value_quantized_flat == i)
-              if mask.sum() == 0:
-                  continue  # Skip if no pixels at this brightness level
-
-              colors = normalized_color[mask]
-
-              # Perform K-means clustering
-              n_clusters = min(n_pallets, colors.shape[0])  # Ensure n_clusters does not exceed number of samples
-              if n_clusters == 0:
-                  continue  # Skip if no colors to cluster
-              kmeans = KMeans(n_clusters=n_clusters, n_init=1, max_iter=10, random_state=0)
-              labels = kmeans.fit_predict(colors.cpu().numpy())
-              cluster_centers = torch.tensor(kmeans.cluster_centers_, device=device)
-              if saturation != 1.0:
-                  # boost chroma away from gray (1,1,1) to counter palette desaturation;
-                  # preserves luma (both gray and chroma have luma 1), so brightness is unchanged
-                  cluster_centers = 1.0 + saturation * (cluster_centers - 1.0)
-
-              # Step 5: Set new_pallet
-              brightness_value = (i / (pallet_size - 1))
-              # scale by pallet_inertia so decode's (pallet / pallet_inertia) reproduces the
-              # original colour instead of halving it (encode/decode round-trip fix)
-              new_pallet[i, :n_clusters, :] = cluster_centers * brightness_value * self.pallet_inertia
-              if n_clusters < n_pallets:
-                  # Fill remaining pallets with the last cluster center
-                  new_pallet[i, n_clusters:, :] = cluster_centers[-1] * brightness_value * self.pallet_inertia
-
-              # Step 6: Assign new_tensor
-              indices = torch.nonzero(mask).squeeze()
-              labels = torch.tensor(labels, device=device)
-              h = self.value.shape[0]
-              w = self.value.shape[1]
-              k_indices = labels.long()
-              y_indices = (indices // w).long()
-              x_indices = (indices % w).long()
-              new_tensor[k_indices, y_indices, x_indices] = 1
-
-          # Normalize new_tensor
-          new_tensor = new_tensor.clamp(0, 1)
-
-          # Assign new tensors to self.pallet and self.tensor
-          self.pallet.copy_(new_pallet)
-          self.tensor.copy_(new_tensor)
-
+        Now: one set of n_pallets colour clusters for the whole picture (k-means on colour direction, weighted by
+        brightness), column k = cluster k at every level, each entry = the mean colour of the pixels that use it,
+        stored gamma-compensated and made brightness-monotonic down each column (so the sort leaves it alone)."""
+        if self.auto_colour:
+            return self._encode_image_auto(pil_image, saturation)
+        width, height = self.image_shape
+        scale = self.scale
+        ref = TF.to_tensor(pil_image.resize((width // scale, height // scale), Image.LANCZOS)).to(device)
+        S, K = self.pallet_size, self.n_pallets
+        lw = torch.tensor([0.299, 0.587, 0.114], device=device).view(3, 1, 1)
+        value = (ref * lw).sum(dim=0)
+        self.value.copy_(value)
+        rgb = ref.permute(1, 2, 0).reshape(-1, 3).clamp(0, 1)
+        if saturation != 1.0:                                     # chroma away from grey, luma kept
+            y = (rgb * lw.view(1, 3)).sum(-1, keepdim=True)
+            rgb = (y + saturation * (rgb - y)).clamp(0, 1)
+        level = (value.clamp(0, 1) * (S - 1)).round().long().view(-1)          # the row decode reads
+        gamma = float(self.current_gamma) if float(self.current_gamma) > 0 else 1.0
+        P = rgb.pow(1.0 / gamma)                                  # palette-space colour: decode raises it to gamma
+        w3 = lw.view(1, 3)
+        n = (P.square() * w3).sum(-1).sqrt()                      # the brightness sort_pallet orders a column by
+        d = P / n.clamp_min(1e-4).unsqueeze(-1)                   # colour direction (what a column should share)
+        wt = n.square()                                           # dark pixels: noisy direction, little to lose
+        N = d.shape[0]
+        g = torch.Generator(device="cpu").manual_seed(0)          # own generator: the run's random stream is untouched
+        sub = torch.randperm(N, generator=g)[:min(N, 200_000)].to(device)
+        ds, ws = d[sub], wt[sub]
+        # farthest-point start, then weighted Lloyd steps
+        cent = ds[ws.argmax()].unsqueeze(0)
+        dist = (ds - cent).square().sum(-1)
+        for _ in range(1, K):
+            pick = (dist * ws).argmax()
+            cent = torch.cat([cent, ds[pick].unsqueeze(0)])
+            dist = torch.minimum(dist, (ds - ds[pick]).square().sum(-1))
+        for _ in range(20):
+            lab = torch.cdist(ds, cent).argmin(-1)
+            num = torch.zeros(K, 3, device=device).index_add_(0, lab, ds * ws.unsqueeze(-1))
+            den = torch.zeros(K, device=device).index_add_(0, lab, ws)
+            cent = torch.where(den.unsqueeze(-1) > 0, num / den.clamp_min(1e-12).unsqueeze(-1), cent)
+        label = torch.cat([torch.cdist(d[a:a + 262144], cent).argmin(-1) for a in range(0, N, 262144)])
+        # every (level, cluster) cell: the mean colour of its pixels
+        cell = level * K + label
+        cnt = torch.zeros(S * K, device=device).index_add_(0, cell, torch.ones(N, device=device))
+        mean = torch.zeros(S * K, 3, device=device).index_add_(0, cell, P) / cnt.clamp_min(1).unsqueeze(-1)
+        cnt, mean = cnt.view(S, K).cpu().numpy(), mean.view(S, K, 3).cpu().numpy().astype("float64")
+        lwn = np.array([0.299, 0.587, 0.114])
+        dirs = cent.cpu().numpy().astype("float64")
+        dirs = dirs / np.sqrt((dirs ** 2 * lwn).sum(-1, keepdims=True)).clip(1e-6)
+        norm = np.sqrt((mean ** 2 * lwn).sum(-1))                 # S x K
+        rows = np.arange(S, dtype="float64")
+        # brightness of the levels as the picture has them (fills in cells no pixel uses)
+        tot = cnt.sum(1)
+        lvl = np.where(tot > 0, (norm * cnt).sum(1) / np.maximum(tot, 1), 0.0)
+        have = tot > 0
+        lvl = np.interp(rows, rows[have], lvl[have]) if have.any() else rows / max(1, S - 1)
+        out = np.zeros((S, K, 3))
+        for k in range(K):
+            used = cnt[:, k] > 0
+            nk = np.where(used, norm[:, k], lvl)
+            if used.sum() >= 2:                                   # between its own used levels: its own curve
+                nk = np.where(used, nk, np.interp(rows, rows[used], norm[used, k]))
+            # non-decreasing down the column (pool adjacent violators, weighted by pixel count), then strictly rising
+            vals, wts, size = [], [], []
+            for i in range(S):
+                vals.append(nk[i]); wts.append(cnt[i, k] + 1e-3); size.append(1)
+                while len(vals) > 1 and vals[-2] > vals[-1]:
+                    wsum = wts[-2] + wts[-1]
+                    vals[-2] = (vals[-2] * wts[-2] + vals[-1] * wts[-1]) / wsum
+                    wts[-2] = wsum; size[-2] += size[-1]
+                    vals.pop(); wts.pop(); size.pop()
+            mono = np.repeat(vals, size) + rows * 1e-6
+            col = np.where(used[:, None], mean[:, k], dirs[k][None] * nk[:, None])
+            cn = np.sqrt((col ** 2 * lwn).sum(-1))
+            out[:, k] = col * (mono / np.maximum(cn, 1e-6))[:, None]
+        new_pallet = torch.as_tensor(out, dtype=self.pallet.dtype, device=device).clamp(0, 1) * self.pallet_inertia
+        new_tensor = torch.zeros_like(self.tensor)
+        h, w = self.value.shape[0], self.value.shape[1]
+        idx = torch.arange(N, device=device)
+        new_tensor[label, idx // w, idx % w] = 1
+        self.pallet.copy_(new_pallet)
+        self.tensor.copy_(new_tensor)
 
     @torch.no_grad()
     def _encode_image_auto(self, pil_image, saturation=1.0):

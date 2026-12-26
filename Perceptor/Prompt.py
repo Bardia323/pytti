@@ -24,8 +24,8 @@ def make_mask(mask, thresh):
       return Rotoscoper(mask[1:-1])
     mask_fun = mask_image(mask[1:-1])
   else:
-    mask_fun = MASK_DICT.get(mask,mask_semantic(mask))
-  return lambda pos, size, emb: mask_fun(size,pos,emb,parametric_eval(thresh))
+    mask_fun = MASK_DICT[mask] if mask in MASK_DICT else mask_semantic(mask)
+  return lambda pos, size, emb: mask_fun(pos, size, emb, parametric_eval(thresh))
 
 @torch.no_grad()
 def mask_right(pos, size, emb, thresh = 0.5):
