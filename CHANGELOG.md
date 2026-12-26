@@ -4,6 +4,8 @@ All notable changes to **PyTTI** are tracked here between releases.
 
 ## [Unreleased]
 ### Added
+- **Motion-Tracked & Orientation-Matched Cutouts (`pytti/cutout_sampling.py`, `pytti/test_cutout_tracking.py`, `Pytti_7.ipynb`)**: added `MotionCutoutTracker` + `oriented_affine_theta`, using the exact backward warp grid (`_MOTION["grid"]`) and polar decomposition of its 2×2 Jacobian to rotate, translate, and scale tracked cutouts with camera motion so subjects (like faces) stay upright and intact; cutouts exiting the frame or over/under-zooming respawn automatically in newly disoccluded / stretched / smeared regions. Controlled via `cut_motion_track` (`OPT["cut_motion_track"]`).
+### Added
 - **Draft Mode kernel/engine support** (`Pytti_7.ipynb` Cell 11): added `_draft_cutn` cutout cap override and `_draft_lr_mult` learning-rate multiplier for fast static draft previews.
 
 ## [1.0.0] - 2026-12-26 (First Patreon Release)

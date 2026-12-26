@@ -237,6 +237,214 @@ def _compute_importance_map(img, focus_mode, motion_ctx=None, grid_hw=48):
     return None
 
 
+class MotionCutoutTracker:
+    """Tracks a bank of (cx, cy, side, angle) cutouts across camera warps using the
+    exact backward warp grid ``motion_ctx["grid"]``:
+      1. Advects each cutout center forward through the warp (via fast vectorized inverse-grid lookup + Newton step).
+      2. Extracts exact local rotation (polar decomposition of the 2x2 Jacobian) and scale so rotating/zooming
+         subjects (like faces) stay orientation-locked inside their cutouts.
+      3. Detects cutouts leaving the frame or over/under-zooming and respawns them preferentially in newly
+         disoccluded / stretched / smeared regions (``oob`` + Jacobian expansion).
+    """
+
+    def __init__(self, key="default"):
+        self.key = key
+        self.cx = None
+        self.cy = None
+        self.side = None
+        self.angle = None
+        self.grid_n = -1
+        self.shape = None  # (count, width, height)
+
+    def reset(self):
+        self.cx = self.cy = self.side = self.angle = None
+        self.grid_n = -1
+        self.shape = None
+
+    @torch.no_grad()
+    def _init_bank(self, count, width, height, cut_size, power, padding, border, device, min_side_frac=0.0):
+        side, offx, offy = balanced_boxes(
+            count, width, height, cut_size, power, padding, border, device,
+            step_idx=0, native_detail=True, scale_mode="balanced",
+        )
+        short = float(min(width, height))
+        if min_side_frac > 0.0:
+            side = side.clamp(min=short * float(min_side_frac), max=short)
+            offx = offx.clamp_min(0.0).minimum(float(width) - side)
+            offy = offy.clamp_min(0.0).minimum(float(height) - side)
+        self.cx = offx + side * 0.5
+        self.cy = offy + side * 0.5
+        self.side = side
+        self.angle = torch.zeros(count, device=device, dtype=torch.float32)
+        self.shape = (count, width, height)
+
+    @torch.no_grad()
+    def step(self, count, width, height, cut_size, power, padding, border, device,
+             motion_ctx=None, input_img=None, min_side_frac=0.0, keep_anchors=1):
+        """Return tracked ``(cx, cy, side, angle)`` tensors of shape ``(count,)`` on ``device``."""
+        need_init = (
+            self.cx is None
+            or self.shape != (count, width, height)
+            or self.cx.device != device
+        )
+        if need_init:
+            self._init_bank(count, width, height, cut_size, power, padding, border, device,
+                            min_side_frac=min_side_frac)
+            self.grid_n = int((motion_ctx or {}).get("grid_n", -1))
+            return self.cx, self.cy, self.side, self.angle
+
+        mc = motion_ctx or {}
+        gn = int(mc.get("grid_n", -1))
+        grid = mc.get("grid")
+        if gn == self.grid_n or not torch.is_tensor(grid) or grid.dim() != 4 or grid.shape[-1] != 2:
+            return self.cx, self.cy, self.side, self.angle
+
+        self.grid_n = gn
+        short = float(min(width, height))
+        ghw = 48
+        # Downsample backward warp grid G(x_new, y_new) = (u_old, v_old) in [-1, 1]
+        g = grid[:1].float().to(device).permute(0, 3, 1, 2)  # (1, 2, H, W)
+        gs = F.interpolate(g, size=(ghw, ghw), mode="bilinear", align_corners=True)[0]  # (2, ghw, ghw)
+        # Pixel-scaled spatial derivatives of backward map G w.r.t. new pixel coords
+        # d(u_old_px)/d(x_new_px), d(u_old_px)/d(y_new_px), d(v_old_px)/d(x_new_px), d(v_old_px)/d(y_new_px)
+        step_x_px = float(width) / max(1, ghw - 1)
+        step_y_px = float(height) / max(1, ghw - 1)
+        du_dx = F.pad(((gs[0, :, 1:] - gs[0, :, :-1]) * (0.5 * width / step_x_px))[None, None], (0, 1, 0, 0), mode="replicate")[0, 0]
+        du_dy = F.pad(((gs[0, 1:, :] - gs[0, :-1, :]) * (0.5 * width / step_y_px))[None, None], (0, 0, 0, 1), mode="replicate")[0, 0]
+        dv_dx = F.pad(((gs[1, :, 1:] - gs[1, :, :-1]) * (0.5 * height / step_x_px))[None, None], (0, 1, 0, 0), mode="replicate")[0, 0]
+        dv_dy = F.pad(((gs[1, 1:, :] - gs[1, :-1, :]) * (0.5 * height / step_y_px))[None, None], (0, 0, 0, 1), mode="replicate")[0, 0]
+
+        # Invert G to advect each cutout's old center (u_old, v_old) -> new center (u_new, v_new)
+        u_old = (self.cx / float(width)) * 2.0 - 1.0
+        v_old = (self.cy / float(height)) * 2.0 - 1.0
+        lin = torch.linspace(-1.0, 1.0, ghw, device=device)
+        gy_grid, gx_grid = torch.meshgrid(lin, lin, indexing="ij")
+        # Nearest-neighbor lookup on the 48x48 grid (exact, non-divergent even under large jumps)
+        flat_u = gs[0].reshape(1, -1)  # (1, ghw*ghw)
+        flat_v = gs[1].reshape(1, -1)
+        dist2 = (flat_u - u_old[:, None]).square() + (flat_v - v_old[:, None]).square()
+        min_d2, best = dist2.min(dim=1)
+        u_new = gx_grid.reshape(-1)[best]
+        v_new = gy_grid.reshape(-1)[best]
+
+        # 2 vectorized Newton refinement steps using local Jacobian of G for sub-pixel accuracy
+        gs_b = gs[None]  # (1, 2, ghw, ghw)
+        j_map = torch.stack((du_dx, du_dy, dv_dx, dv_dy), dim=0)[None]  # (1, 4, ghw, ghw)
+        for _ in range(2):
+            pts = torch.stack((u_new, v_new), dim=-1).view(1, 1, count, 2)
+            g_at = F.grid_sample(gs_b, pts, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0]  # (2, N)
+            err_x = (g_at[0] - u_old) * (0.5 * width)
+            err_y = (g_at[1] - v_old) * (0.5 * height)
+            j_at = F.grid_sample(j_map, pts, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0]  # (4, N)
+            a, b, c, d = j_at[0], j_at[1], j_at[2], j_at[3]
+            det = a * d - b * c
+            safe_det = torch.where(det.abs() < 1e-4, torch.full_like(det, 1e-4), det)
+            dx_px = (d * err_x - b * err_y) / safe_det
+            dy_px = (-c * err_x + a * err_y) / safe_det
+            u_new = (u_new - (dx_px.clamp(-width * 0.15, width * 0.15)) * (2.0 / width)).clamp(-1.3, 1.3)
+            v_new = (v_new - (dy_px.clamp(-height * 0.15, height * 0.15)) * (2.0 / height)).clamp(-1.3, 1.3)
+
+        # Evaluate local backward Jacobian J at final new positions -> forward Jacobian M = J^-1
+        pts = torch.stack((u_new, v_new), dim=-1).view(1, 1, count, 2)
+        j_at = F.grid_sample(j_map, pts, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0]
+        a, b, c, d = j_at[0], j_at[1], j_at[2], j_at[3]
+        det = a * d - b * c
+        valid_j = det.abs() > 1e-3
+        safe_det = torch.where(valid_j, det, torch.ones_like(det))
+        # Forward map M = J^-1 = [[d, -b], [-c, a]] / det
+        m00, m01, m10, m11 = d / safe_det, -b / safe_det, -c / safe_det, a / safe_det
+        # Polar decomposition rotation angle of M: delta_theta = atan2(m10 - m01, m00 + m11)
+        d_theta = torch.where(valid_j, torch.atan2(m10 - m01, m00 + m11), torch.zeros_like(det))
+        d_theta = d_theta.clamp(-math.radians(45.0), math.radians(45.0))
+        # Local isotropic scale factor = sqrt(|det(M)|) = 1 / sqrt(|det(J)|)
+        scale_f = torch.where(valid_j, det.abs().clamp_min(0.25).rsqrt(), torch.ones_like(det)).clamp(0.82, 1.22)
+
+        new_cx = (u_new + 1.0) * 0.5 * float(width)
+        new_cy = (v_new + 1.0) * 0.5 * float(height)
+        new_side = self.side * scale_f
+        new_angle = torch.remainder(self.angle + d_theta + math.pi, 2.0 * math.pi) - math.pi
+
+        # Mark cutouts that exited the frame, lost correspondence (occluded), or over/under-zoomed
+        min_s = max(float(cut_size) * 0.65, short * max(0.16, float(min_side_frac)))
+        max_s = short * 0.98
+        margin_x = 0.06 * float(width)
+        margin_y = 0.06 * float(height)
+        dead = (
+            (min_d2 > 0.025)  # old center no longer visible in new frame
+            | (new_cx < margin_x) | (new_cx > float(width) - margin_x)
+            | (new_cy < margin_y) | (new_cy > float(height) - margin_y)
+            | (new_side < min_s) | (new_side > max_s)
+            | (~valid_j)
+        )
+        # Keep leading anchor(s) gently centered on-frame if requested (global coherence)
+        k_anc = min(count, max(0, int(keep_anchors)))
+        if k_anc > 0:
+            dead[:k_anc] = False
+            new_cx[:k_anc] = new_cx[:k_anc].clamp(short * 0.25, float(width) - short * 0.25)
+            new_cy[:k_anc] = new_cy[:k_anc].clamp(short * 0.25, float(height) - short * 0.25)
+            new_side[:k_anc] = new_side[:k_anc].clamp(short * 0.72, short)
+
+        n_dead = int(dead.sum().item())
+        if n_dead > 0:
+            # Respawn dead cutouts in newly revealed / disoccluded / smeared regions!
+            dummy_img = input_img if input_img is not None else torch.zeros((1, 3, 16, 16), device=device)
+            imp = _compute_importance_map(dummy_img, "Disocclusion / New regions", motion_ctx=mc, grid_hw=ghw)
+            probs = imp.reshape(-1).clamp_min(1e-5) if imp is not None else torch.ones(ghw * ghw, device=device)
+            picks = torch.multinomial(probs, n_dead, replacement=True)
+            gy_r = (picks // ghw).float() + torch.rand(n_dead, device=device)
+            gx_r = (picks % ghw).float() + torch.rand(n_dead, device=device)
+            rx_cx = (gx_r / ghw) * float(width)
+            ry_cy = (gy_r / ghw) * float(height)
+            lo_f = max(0.24, float(min_side_frac))
+            rs = (short * (lo_f + (0.72 - lo_f) * torch.rand(n_dead, device=device).pow(max(0.5, float(power) * 0.6)))).clamp(min_s, max_s)
+            idx_dead = torch.nonzero(dead, as_tuple=False).squeeze(1)
+            new_cx[idx_dead] = rx_cx.clamp(rs * 0.35, float(width) - rs * 0.35)
+            new_cy[idx_dead] = ry_cy.clamp(rs * 0.35, float(height) - rs * 0.35)
+            new_side[idx_dead] = rs
+            new_angle[idx_dead] = 0.0  # fresh upright orientation in newly revealed region
+
+        self.cx = new_cx
+        self.cy = new_cy
+        self.side = new_side
+        self.angle = new_angle
+        return self.cx, self.cy, self.side, self.angle
+
+
+_TRACKERS = {}
+
+
+def get_motion_tracker(key="pytti"):
+    tr = _TRACKERS.get(key)
+    if tr is None:
+        tr = MotionCutoutTracker(key=key)
+        _TRACKERS[key] = tr
+    return tr
+
+
+def oriented_affine_theta(cx, cy, side, angle, width, height, padding=0.0, border="clamp", padded=False):
+    """Build ``(N, 2, 3)`` affine sampling matrices for ``F.affine_grid`` / ``F.grid_sample``
+    centered at ``(cx, cy)`` (pixels) with size ``side`` and clockwise rotation ``angle`` (radians).
+    When a subject rotates by ``+angle`` in image space, sampling with this ``theta`` keeps the
+    subject upright inside the extracted cutout!
+    """
+    cos = torch.cos(angle)
+    sin = torch.sin(angle)
+    px, py = (0, 0) if border == "clamp" else (
+        min(round(width * padding), width), min(round(height * padding), height))
+    w_dom = float(width + 2 * px) if padded else float(width)
+    h_dom = float(height + 2 * py) if padded else float(height)
+    # In grid_sample coords (x right, y down), rotating the sampling box by +angle clockwise:
+    # x_img = cx + (u * cos - v * sin) * (side / 2)
+    # y_img = cy + (u * sin + v * cos) * (side / 2)
+    dx = cx - float(width) * 0.5
+    dy = cy - float(height) * 0.5
+    theta = torch.stack((
+        side * cos / w_dom, -side * sin / w_dom, 2.0 * dx / w_dom,
+        side * sin / h_dom,  side * cos / h_dom, 2.0 * dy / h_dom,
+    ), dim=1).view(-1, 2, 3)
+    return theta
+
+
 def sample_structured_cutouts(
     count, width, height, cut_size, power, padding, border, device,
     mode="Radial Balanced",
@@ -251,6 +459,7 @@ def sample_structured_cutouts(
     adaptive_focus="Off",
     adaptive_strength=0.4,
     motion_ctx=None,
+    motion_track=False,
 ):
     """Unified structured cutout generator supporting all composition, orientation,
     symmetry, aspect-jitter, and adaptive-focus patterns.
@@ -266,6 +475,35 @@ def sample_structured_cutouts(
         min(round(width * padding), width), min(round(height * padding), height))
     w_dom = (width + 2 * px) if padded else width
     h_dom = (height + 2 * py) if padded else height
+
+    # Motion-tracked & orientation-matched cutouts: follow camera rotation/zoom/pan and respawn
+    # exiting cutouts into newly disoccluded/smeared regions.
+    if motion_track:
+        tr = get_motion_tracker("pytti")
+        n_anc = min(count, (long + short - 1) // short)
+        cx, cy, size, angle = tr.step(
+            count, width, height, cut_size, power, padding, border, device,
+            motion_ctx=motion_ctx, input_img=input_img, keep_anchors=n_anc,
+        )
+        # Small per-step micro-jitter (+/- 1.5% of side) so CLIP doesn't overfit exact pixel grid
+        j_px = (torch.rand_like(cx) - 0.5) * (size * 0.03)
+        j_py = (torch.rand_like(cy) - 0.5) * (size * 0.03)
+        cx_j = (cx + j_px).clamp(0.0, float(width))
+        cy_j = (cy + j_py).clamp(0.0, float(height))
+        theta = oriented_affine_theta(cx_j, cy_j, size, angle, width, height,
+                                      padding=padding, border=border, padded=padded)
+        offx = cx_j - size * 0.5
+        offy = cy_j - size * 0.5
+        scale_eff = size / float(cut_size)
+        if overview and count >= 2:
+            theta[0] = 0.0
+            theta[0, 0, 0] = width / float(w_dom)
+            theta[0, 1, 1] = height / float(h_dom)
+            size[0] = float(short)
+            offx[0] = 0.0
+            offy[0] = 0.0
+            scale_eff[0] = float(max(width, height)) / float(cut_size)
+        return theta, size, offx, offy, scale_eff, True
 
     scale_mode = "pyramid" if mode == "Multi-Tier Pyramid" else ("foveated" if mode == "Foveated" else "balanced")
     size, offx, offy = balanced_boxes(
