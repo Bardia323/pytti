@@ -633,6 +633,7 @@ class PixelImage(DifferentiableImage):
         if out is not None:
             if out.shape[-2:] != (height, width):      # pixel_size > 1: upscale (nearest)
                 out = F.interpolate(out, size=(height, width), mode='nearest')
+            self._last_z = out.detach()
             return out
 
         # Brightness values of pixels
