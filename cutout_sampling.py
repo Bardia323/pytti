@@ -485,7 +485,9 @@ def topology_angles_and_scales(
     dy = cy - float(height) * 0.5
     radius = torch.hypot(dx, dy)
     r_ell = torch.hypot(dx / max(1.0, width * 0.5), dy / max(1.0, height * 0.5)).clamp(0.0, 1.414)
-    upright = ((side >= short * 0.98) | (radius < 1e-4)) if keep_large_upright else (radius < 1e-4)
+    is_rad_sing = mode in ("Radial Balanced", "Soft Radial", "Spiral Swirl", "Hyperbolic Disk", "Counter-Rotating Rings")
+    sing = (radius < 1e-4) if is_rad_sing else torch.zeros_like(cx, dtype=torch.bool)
+    upright = ((side >= short * 0.98) | sing) if keep_large_upright else sing
     ang = torch.zeros_like(cx)
     s_out = side.clone()
 
