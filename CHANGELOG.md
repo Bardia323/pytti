@@ -4,6 +4,7 @@ All notable changes to **PyTTI** are tracked here between releases.
 
 ## [Unreleased]
 ### Added
+- **7 Topological Cutout Patterns (`pytti/cutout_sampling.py`, `pytti/test_cutout_topologies.py`, `Pytti_7.ipynb`)**: added `Hyperbolic Disk` (Poincaré shrinking rim), `Dipole Vortex` (twin-pole figure-8 flow), `Möbius Twist` (smooth 0°→180° half-twist), `Counter-Rotating Rings` (alternating ±twist interlocking bands), `Torus Wrap` (borderless modular wrap across opposite edges), `Voronoi Shards` (9-cell faceted local gravities), and `Depth-Contour Aligned` (aligns cutouts along 3D depth ridges / luma contours), with shared `topology_angles_and_scales()` so Diffusion matches PyTTI automatically.
 - **Motion-Tracked & Orientation-Matched Cutouts (`pytti/cutout_sampling.py`, `pytti/test_cutout_tracking.py`, `Pytti_7.ipynb`)**: added `MotionCutoutTracker` + `oriented_affine_theta`, using the exact backward warp grid (`_MOTION["grid"]`) and polar decomposition of its 2×2 Jacobian to rotate, translate, and scale tracked cutouts with camera motion so subjects (like faces) stay upright and intact; cutouts exiting the frame or over/under-zooming respawn automatically in newly disoccluded / stretched / smeared regions. Controlled via `cut_motion_track` (`OPT["cut_motion_track"]`).
 ### Added
 - **Draft Mode kernel/engine support** (`Pytti_7.ipynb` Cell 11): added `_draft_cutn` cutout cap override and `_draft_lr_mult` learning-rate multiplier for fast static draft previews.

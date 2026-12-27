@@ -15,6 +15,13 @@ CUTOUT_MODES = (
     "Multi-Tier Pyramid",
     "Bilateral Mirror",
     "Kaleidoscope 4-Way",
+    "Hyperbolic Disk",
+    "Dipole Vortex",
+    "Möbius Twist",
+    "Counter-Rotating Rings",
+    "Torus Wrap",
+    "Voronoi Shards",
+    "Depth-Contour Aligned",
 )
 
 ADAPTIVE_FOCUS_MODES = (
@@ -36,6 +43,25 @@ ORIENTED_MODES = {
     "Spiral Swirl",
     "Bilateral Mirror",
     "Kaleidoscope 4-Way",
+    "Hyperbolic Disk",
+    "Dipole Vortex",
+    "Möbius Twist",
+    "Counter-Rotating Rings",
+    "Voronoi Shards",
+    "Depth-Contour Aligned",
+}
+
+TOPOLOGY_MODES = {
+    "Radial Balanced",
+    "Soft Radial",
+    "Spiral Swirl",
+    "Hyperbolic Disk",
+    "Dipole Vortex",
+    "Möbius Twist",
+    "Counter-Rotating Rings",
+    "Torus Wrap",
+    "Voronoi Shards",
+    "Depth-Contour Aligned",
 }
 
 
@@ -445,6 +471,99 @@ def oriented_affine_theta(cx, cy, side, angle, width, height, padding=0.0, borde
     return theta
 
 
+@torch.no_grad()
+def topology_angles_and_scales(
+    cx, cy, side, width, height, mode,
+    radial_blend=0.5, spiral_angle=40.0, motion_ctx=None, input_img=None, keep_large_upright=True,
+):
+    """Single source of truth for topological cutout orientations and scale modulation,
+    shared by BOTH PyTTI (`sample_structured_cutouts`) and Diffusion (`_pass_cutouts`).
+    Returns ``(angle_rad, side_out)`` tensors of shape ``(N,)``."""
+    device = cx.device
+    short = float(min(width, height))
+    dx = cx - float(width) * 0.5
+    dy = cy - float(height) * 0.5
+    radius = torch.hypot(dx, dy)
+    r_ell = torch.hypot(dx / max(1.0, width * 0.5), dy / max(1.0, height * 0.5)).clamp(0.0, 1.414)
+    upright = ((side >= short * 0.98) | (radius < 1e-4)) if keep_large_upright else (radius < 1e-4)
+    ang = torch.zeros_like(cx)
+    s_out = side.clone()
+
+    if mode == "Radial Balanced":
+        ang = torch.where(upright, ang, torch.atan2(dx, -dy))
+    elif mode == "Soft Radial":
+        r_norm = (radius / max(1.0, 0.5 * math.hypot(width, height))).clamp(0.0, 1.0)
+        eff_b = float(max(0.0, min(1.0, radial_blend))) * ((r_norm - 0.15) / 0.85).clamp(0.0, 1.0)
+        ang = torch.where(upright, ang, torch.atan2(dx, -dy) * eff_b)
+    elif mode == "Spiral Swirl":
+        ang = torch.where(upright, ang, torch.atan2(dx, -dy) + math.radians(float(spiral_angle)))
+    elif mode == "Hyperbolic Disk":
+        # Poincaré disk: conformal scale shrinks toward rim (1 - r^2), radial orientation outward
+        r_cl = r_ell.clamp(0.0, 1.0)
+        poincare = (1.0 - 0.72 * (r_cl * r_cl)).clamp(0.24, 1.0)
+        s_out = torch.where(upright, s_out, (s_out * poincare).clamp(min=short * 0.16, max=short))
+        ang = torch.where(upright, ang, torch.atan2(dx, -dy))
+    elif mode == "Dipole Vortex":
+        # Two opposite singularities along the longer axis -> magnetic field / figure-8 topology
+        if height >= width:
+            x1, y1 = width * 0.5, height * 0.30
+            x2, y2 = width * 0.5, height * 0.70
+        else:
+            x1, y1 = width * 0.30, height * 0.5
+            x2, y2 = width * 0.70, height * 0.5
+        a1 = torch.atan2(cy - y1, cx - x1)
+        a2 = torch.atan2(cy - y2, cx - x2)
+        ang = torch.where(upright, ang, a1 - a2)
+    elif mode == "Möbius Twist":
+        # Smooth 0 -> 180 deg half-twist along the long axis of the frame
+        u_long = (cy / max(1.0, float(height))) if height >= width else (cx / max(1.0, float(width)))
+        ang = torch.where(upright, ang, u_long.clamp(0.0, 1.0) * math.pi)
+    elif mode == "Counter-Rotating Rings":
+        # Concentric bands alternating +twist and -twist like interlocking gears
+        ring_idx = (r_ell.clamp(0.0, 0.999) * 4.0).floor().long()
+        sign = torch.where((ring_idx % 2) == 0, torch.ones_like(cx), -torch.ones_like(cx))
+        twist = math.radians(max(20.0, abs(float(spiral_angle))))
+        ang = torch.where(upright, ang, torch.atan2(dx, -dy) + sign * twist)
+    elif mode == "Voronoi Shards":
+        # 9 deterministic golden-angle cellular shards, each with its own locked gravity orientation
+        n_seeds = 9
+        idx = torch.arange(n_seeds, device=device, dtype=torch.float32)
+        ga = idx * 2.399963229728653
+        rad_s = ((idx + 0.5) / n_seeds).sqrt() * 0.44
+        sx = (0.5 + torch.cos(ga) * rad_s) * float(width)
+        sy = (0.5 + torch.sin(ga) * rad_s) * float(height)
+        seed_ang = ((idx * 1.61803398875) % 1.0) * (2.0 * math.pi) - math.pi
+        d2 = (cx[:, None] - sx[None, :]).square() + (cy[:, None] - sy[None, :]).square()
+        nearest = d2.argmin(dim=1)
+        ang = torch.where(upright, ang, seed_ang[nearest])
+    elif mode == "Depth-Contour Aligned":
+        # Align each cutout along the local 3D depth contour tangent (or luma edge tangent if no depth)
+        ghw = 48
+        field = None
+        depth = (motion_ctx or {}).get("depth")
+        if torch.is_tensor(depth):
+            d = depth.float().to(device)
+            if d.dim() == 2:
+                d = d[None, None]
+            elif d.dim() == 3:
+                d = d[None, :1]
+            field = F.interpolate(d, size=(ghw, ghw), mode="area")
+        elif input_img is not None:
+            sm = F.interpolate(input_img[:1].detach().float().to(device), size=(ghw, ghw), mode="area")
+            field = (0.299 * sm[:, 0:1] + 0.587 * sm[:, 1:2] + 0.114 * sm[:, 2:3])
+        if field is not None:
+            gx = F.pad(field[:, :, :, 1:] - field[:, :, :, :-1], (0, 1, 0, 0), mode="replicate")
+            gy = F.pad(field[:, :, 1:, :] - field[:, :, :-1, :], (0, 0, 0, 1), mode="replicate")
+            gxy = torch.cat([gx, gy], dim=1)  # (1, 2, ghw, ghw)
+            pts = torch.stack(((cx / float(width)) * 2.0 - 1.0, (cy / float(height)) * 2.0 - 1.0), dim=-1).view(1, 1, -1, 2)
+            sampled = F.grid_sample(gxy, pts, mode="bilinear", padding_mode="border", align_corners=True)[0, :, 0]
+            mag = torch.hypot(sampled[0], sampled[1])
+            tangent = torch.atan2(sampled[1], sampled[0])
+            ang = torch.where(upright | (mag < 1e-4), ang, tangent)
+
+    return ang, s_out
+
+
 def sample_structured_cutouts(
     count, width, height, cut_size, power, padding, border, device,
     mode="Radial Balanced",
@@ -589,8 +708,37 @@ def sample_structured_cutouts(
         offy[i3:i3 + q] = height - (y_base + s_base)
         flip_x[i3:i3 + q] = -1.0; flip_y[i3:i3 + q] = -1.0
 
-    # 3) Orientation transform -> theta (count, 2, 3)
-    if mode == "Radial Balanced":
+    # 3) Orientation & topological transform -> theta (count, 2, 3)
+    if mode == "Torus Wrap":
+        # Allow cutouts to straddle all 4 borders freely; caller wraps grid modulo [-1, 1]
+        cx = torch.rand(count, device=device) * float(width)
+        cy = torch.rand(count, device=device) * float(height)
+        if n_anchors > 0:
+            cx[:n_anchors] = offx[:n_anchors] + size[:n_anchors] * 0.5
+            cy[:n_anchors] = offy[:n_anchors] + size[:n_anchors] * 0.5
+        offx, offy = cx - size * 0.5, cy - size * 0.5
+        dx, dy = cx - width / 2, cy - height / 2
+        theta = torch.zeros(count, 2, 3, device=device, dtype=torch.float32)
+        theta[:, 0, 0] = (size / w_dom) * flip_x
+        theta[:, 1, 1] = (size / h_dom) * flip_y
+        theta[:, 0, 2] = 2 * dx / w_dom
+        theta[:, 1, 2] = 2 * dy / h_dom
+    elif mode in ("Hyperbolic Disk", "Dipole Vortex", "Möbius Twist", "Counter-Rotating Rings",
+                  "Voronoi Shards", "Depth-Contour Aligned"):
+        cx, cy = offx + size / 2, offy + size / 2
+        ang, size = topology_angles_and_scales(
+            cx, cy, size, width, height, mode,
+            radial_blend=float(radial_blend), spiral_angle=float(spiral_angle),
+            motion_ctx=motion_ctx, input_img=input_img, keep_large_upright=True,
+        )
+        cos, sin = torch.cos(ang), torch.sin(ang)
+        room = torch.minimum(torch.minimum(cx, width - cx) + px, torch.minimum(cy, height - cy) + py)
+        size = torch.minimum(size, (2 * room / (cos.abs() + sin.abs()).clamp_min(1e-6)).clamp_min(1.0))
+        offx, offy = cx - size / 2, cy - size / 2
+        dx, dy = cx - width / 2, cy - height / 2
+        theta = torch.stack((size * cos / w_dom, -size * sin / w_dom, 2 * dx / w_dom,
+                             size * sin / h_dom,  size * cos / h_dom, 2 * dy / h_dom), 1).view(-1, 2, 3)
+    elif mode == "Radial Balanced":
         theta, size, offx, offy = radial_transform(
             size, offx, offy, width, height, padding, border, padded=padded, blend=1.0, angle_offset_deg=0.0)
     elif mode == "Soft Radial":
