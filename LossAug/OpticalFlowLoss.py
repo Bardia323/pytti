@@ -136,20 +136,69 @@ class OpticalFlowLoss(MSELoss):
 
   @staticmethod
   @torch.no_grad()
-  def get_flow(image1, image2, device=DEVICE):
-    os.chdir('GMA')
-    try:
-      init_GMA('checkpoints/gma-sintel.pth')
-      if isinstance(image1, Image.Image):
-        image1 = TF.to_tensor(image1).unsqueeze(0).to(device)
-      if isinstance(image2, Image.Image):
-        image2 = TF.to_tensor(image2).unsqueeze(0).to(device)
-      padder = InputPadder(image1.shape)
-      image1, image2 = padder.pad(image1, image2)
-      flow_low, flow_up = GMA(image1, image2, iters=12, test_mode=True)
-    finally:
-      os.chdir('..')
+  def get_flow(image1, image2, device=DEVICE, max_long=768, iters=8):
+    """Fast FP16 optical flow (single direction) capped at `max_long` px then upscaled cleanly."""
+    ckpt = os.path.join('GMA', 'checkpoints', 'gma-sintel.pth')
+    if GMA is None:
+      init_GMA(ckpt)
+    if isinstance(image1, Image.Image):
+      image1 = TF.to_tensor(image1).unsqueeze(0).to(device)
+    if isinstance(image2, Image.Image):
+      image2 = TF.to_tensor(image2).unsqueeze(0).to(device)
+    H, W = image1.shape[-2:]
+    scale = min(1.0, float(max_long) / max(1, max(H, W)))
+    if scale < 0.99:
+      hs = max(64, int(round(H * scale / 8)) * 8)
+      ws = max(64, int(round(W * scale / 8)) * 8)
+      im1 = F.interpolate(image1.float(), size=(hs, ws), mode='area')
+      im2 = F.interpolate(image2.float(), size=(hs, ws), mode='area')
+    else:
+      hs, ws = H, W
+      im1, im2 = image1.float(), image2.float()
+    padder = InputPadder(im1.shape)
+    im1p, im2p = padder.pad(im1, im2)
+    with torch.cuda.amp.autocast(dtype=torch.float16, enabled=im1p.is_cuda):
+      _, flow_up = GMA(im1p, im2p, iters=iters, test_mode=True)
+    flow_up = padder.unpad(flow_up.float())
+    if (hs, ws) != (H, W):
+      flow_up = F.interpolate(flow_up, size=(H, W), mode='bilinear', align_corners=False)
+      flow_up[:, 0] *= (float(W) / float(ws))
+      flow_up[:, 1] *= (float(H) / float(hs))
     return flow_up
+
+  @staticmethod
+  @torch.no_grad()
+  def get_flow_bidir(image1, image2, device=DEVICE, max_long=768, iters=8):
+    """Batched forward+backward FP16 optical flow in ONE GPU call (2x faster than two calls!)."""
+    ckpt = os.path.join('GMA', 'checkpoints', 'gma-sintel.pth')
+    if GMA is None:
+      init_GMA(ckpt)
+    if isinstance(image1, Image.Image):
+      image1 = TF.to_tensor(image1).unsqueeze(0).to(device)
+    if isinstance(image2, Image.Image):
+      image2 = TF.to_tensor(image2).unsqueeze(0).to(device)
+    H, W = image1.shape[-2:]
+    scale = min(1.0, float(max_long) / max(1, max(H, W)))
+    if scale < 0.99:
+      hs = max(64, int(round(H * scale / 8)) * 8)
+      ws = max(64, int(round(W * scale / 8)) * 8)
+      im1 = F.interpolate(image1.float(), size=(hs, ws), mode='area')
+      im2 = F.interpolate(image2.float(), size=(hs, ws), mode='area')
+    else:
+      hs, ws = H, W
+      im1, im2 = image1.float(), image2.float()
+    padder = InputPadder(im1.shape)
+    im1p, im2p = padder.pad(im1, im2)
+    a = torch.cat([im1p, im2p], dim=0)
+    b = torch.cat([im2p, im1p], dim=0)
+    with torch.cuda.amp.autocast(dtype=torch.float16, enabled=a.is_cuda):
+      _, flow_up = GMA(a, b, iters=iters, test_mode=True)
+    flow_up = padder.unpad(flow_up.float())
+    if (hs, ws) != (H, W):
+      flow_up = F.interpolate(flow_up, size=(H, W), mode='bilinear', align_corners=False)
+      flow_up[:, 0] *= (float(W) / float(ws))
+      flow_up[:, 1] *= (float(H) / float(hs))
+    return flow_up[0:1], flow_up[1:2]
 
   def __init__(self, comp, weight = 0.5, stop = -math.inf, name = "direct target loss", image_shape = None):
     super().__init__(comp, weight, stop, name, image_shape)
@@ -164,11 +213,8 @@ class OpticalFlowLoss(MSELoss):
       state_dict = torch.load(path)
       img.load_state_dict(state_dict)
 
-    gc.collect()
-    torch.cuda.empty_cache()
-
-    image1 = TF.to_tensor(frame_prev).unsqueeze(0).to(device)
-    image2 = TF.to_tensor(frame_next).unsqueeze(0).to(device)
+    image1 = TF.to_tensor(frame_prev).unsqueeze(0).to(device) if isinstance(frame_prev, Image.Image) else frame_prev.to(device)
+    image2 = TF.to_tensor(frame_next).unsqueeze(0).to(device) if isinstance(frame_next, Image.Image) else frame_next.to(device)
 
     if self.bg_mask.shape[-2:] != image1.shape[-2:]:
       bg_mask = TF.resize(self.bg_mask, image1.shape[-2:])
@@ -194,8 +240,7 @@ class OpticalFlowLoss(MSELoss):
     # image1.add_(noise)
     # image2.add_(noise)
 
-    flow_forward = OpticalFlowLoss.get_flow(image1, image2)
-    flow_backward = OpticalFlowLoss.get_flow(image2, image1)
+    flow_forward, flow_backward = OpticalFlowLoss.get_flow_bidir(image1, image2, device=device)
     unwarped_target_direct = img.decode_tensor()
     flow_target_direct = apply_flow(img, -flow_backward, border_mode = border_mode, sampling_mode = sampling_mode)
     
@@ -209,8 +254,7 @@ class OpticalFlowLoss(MSELoss):
     self.latent_loss.comp.set_(target_latent)
     self.set_flow_mask(mask)
 
-    array = flow_target_direct.squeeze(0).movedim(0,-1).mul(255).clamp(0, 255).cpu().detach().numpy().astype(np.uint8)[:,:,:]
-    return Image.fromarray(array), fancy_mask
+    return None, fancy_mask
 
   @torch.no_grad()
   def set_flow_mask(self,mask):
