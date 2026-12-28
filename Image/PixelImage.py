@@ -883,11 +883,11 @@ class PixelImage(DifferentiableImage):
                 self.pallet.copy_(ramp.view(self.pallet_size, 1, 1).expand(self.pallet_size, self.n_pallets, 3))
 
     @torch.no_grad()
-    def encode_starting_noise(self, rgb_01, random_pallet=False):
+    def encode_starting_noise(self, rgb_01, random_pallet=False, color_mode="RGB"):
         """Initialize the canvas from a [1, 3, h, w] sRGB starting-noise tensor in [0, 1].
 
-        In auto_colour mode writes Oklab directly; in classic Limited Palette mode keeps
-        the limited palette intact (respecting random_initial_palette / target_palette /
+        In auto_colour mode writes Oklab directly; in classic Limited Palette mode builds a
+        strictly limited-palette canvas (respecting random_initial_palette / target_palette /
         lock_palette) and maps the noise directly onto self.value and self.tensor logits
         in the full healthy [0, 1] range so Adam converges immediately.
         """
@@ -903,13 +903,19 @@ class PixelImage(DifferentiableImage):
             self._fit_centres(self._flat_lab())
             return
 
+        c_mode = str(color_mode or "RGB")
         if not self.use_pallet_target:
             if random_pallet:
                 self.pallet.uniform_(to=self.pallet_inertia)
             else:
                 ramp = torch.linspace(0, self.pallet_inertia, self.pallet_size,
-                                      device=self.pallet.device, dtype=self.pallet.dtype)
-                self.pallet.copy_(ramp.view(self.pallet_size, 1, 1).expand(self.pallet_size, self.n_pallets, 3))
+                                      device=self.pallet.device, dtype=self.pallet.dtype).view(self.pallet_size, 1, 1)
+                if c_mode == "Grayscale":
+                    self.pallet.copy_(ramp.expand(self.pallet_size, self.n_pallets, 3))
+                else:
+                    tints = torch.rand(1, self.n_pallets, 3, device=self.pallet.device, dtype=self.pallet.dtype)
+                    tints = (0.60 + 0.40 * tints) if c_mode == "Palette" else (0.20 + 0.80 * tints)
+                    self.pallet.copy_((ramp * tints).clamp(0.0, self.pallet_inertia))
 
         h, w = self.value.shape[-2:]
         if rgb_01.shape[-2:] != (h, w):
@@ -919,9 +925,9 @@ class PixelImage(DifferentiableImage):
         val = (pix * lw).sum(dim=0).clamp(0.0, 1.0)  # [h, w]
         self.value.copy_(val)
 
-        # If all palette columns are identical (unrandomized greyscale ramp), keep healthy
-        # uniform [0, 1] palette-choice logits so all K palettes can specialize immediately.
-        if not random_pallet and not self.use_pallet_target:
+        # If all palette columns are identical (Grayscale ramp without target/random palette),
+        # keep healthy uniform [0, 1] palette-choice logits so all K palettes can specialize.
+        if c_mode == "Grayscale" and not random_pallet and not self.use_pallet_target:
             self.tensor.uniform_()
             return
 
