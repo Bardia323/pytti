@@ -61,8 +61,8 @@ class PlateauTracker:
 
 def anneal_multiplier(step_idx, total_steps, mode="Cosine decay", peak_mult=1.8, floor_mult=0.2):
     """Within-frame LR multiplier at step ``step_idx`` of ``total_steps``."""
-    hi = max(0.05, float(peak_mult))
-    lo = max(0.01, min(hi, float(floor_mult)))
+    hi = max(0.0, float(peak_mult))
+    lo = max(0.0, min(hi, float(floor_mult)))
     T = max(1, int(total_steps))
     if T <= 1:
         return 0.5 * (hi + lo)
