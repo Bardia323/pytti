@@ -79,10 +79,14 @@ def multiscale_gradient(grad, adaptive=0.0):
 
 
 @torch.no_grad()
-def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0):
-    """Layered-music RGB multiscale gradient: coarsest octave enters first, finer octaves fade in
-    smoothly in overlapping windows, and all octaves continue playing together in RMS-balanced RGB
-    harmony (no palette-logit pooling, no high-freq noise blowup)."""
+def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120):
+    """Layered-music RGB multiscale gradient with auto-scaled entrance horizon.
+
+    Coarsest octave enters at step 0, each finer octave fades in smoothly over overlapping
+    windows auto-scaled to `horizon` (draft_steps / auto_scene_steps / pre_animation_steps /
+    steps_per_frame), and once entered all octaves continue playing together in RMS-balanced
+    RGB harmony. Fully compatible with Adaptive LR schedules and Auto optimal budget.
+    """
     g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
     rms = g.square().mean().sqrt()
     levels = [g]
@@ -95,14 +99,16 @@ def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0):
         return grad
     adaptive = max(0.0, min(1.0, float(adaptive)))
     st = max(0, int(step))
+    span = max(8.0, 0.35 * max(16.0, float(horizon or 120)))
+    fade = max(2.0, 0.35 * span)
     acc = None
     for k in range(n - 1, -1, -1):
         idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
         if idx == 0:
             enter = 1.0
         else:
-            t0 = idx * 8
-            prog = max(0.0, min(1.0, (st - t0) / 14.0))
+            t0 = span * (idx / float(n)) * 0.65
+            prog = max(0.0, min(1.0, (st - t0) / fade))
             enter = 0.5 * (1.0 - math.cos(math.pi * prog))
         if acc is not None:
             acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
