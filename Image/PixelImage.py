@@ -874,8 +874,13 @@ class PixelImage(DifferentiableImage):
             self._project_state()
             self._fit_centres(self._flat_lab())
             return
-        if random_pallet:
-            self.pallet.uniform_(to=self.pallet_inertia)
+        if not self.use_pallet_target:
+            if random_pallet:
+                self.pallet.uniform_(to=self.pallet_inertia)
+            else:
+                ramp = torch.linspace(0, self.pallet_inertia, self.pallet_size,
+                                      device=self.pallet.device, dtype=self.pallet.dtype)
+                self.pallet.copy_(ramp.view(self.pallet_size, 1, 1).expand(self.pallet_size, self.n_pallets, 3))
 
     @torch.no_grad()
     def encode_starting_noise(self, rgb_01, random_pallet=False):
@@ -883,7 +888,8 @@ class PixelImage(DifferentiableImage):
 
         In auto_colour mode writes Oklab directly; in classic Limited Palette mode keeps
         the limited palette intact (respecting random_initial_palette / target_palette /
-        lock_palette) and maps the noise directly onto self.value and self.tensor logits.
+        lock_palette) and maps the noise directly onto self.value and self.tensor logits
+        in the full healthy [0, 1] range so Adam converges immediately.
         """
         if self.auto_colour:
             h, w = self.lab.shape[-2:]
@@ -897,8 +903,14 @@ class PixelImage(DifferentiableImage):
             self._fit_centres(self._flat_lab())
             return
 
-        if random_pallet and not self.use_pallet_target:
-            self.pallet.uniform_(to=self.pallet_inertia)
+        if not self.use_pallet_target:
+            if random_pallet:
+                self.pallet.uniform_(to=self.pallet_inertia)
+            else:
+                ramp = torch.linspace(0, self.pallet_inertia, self.pallet_size,
+                                      device=self.pallet.device, dtype=self.pallet.dtype)
+                self.pallet.copy_(ramp.view(self.pallet_size, 1, 1).expand(self.pallet_size, self.n_pallets, 3))
+
         h, w = self.value.shape[-2:]
         if rgb_01.shape[-2:] != (h, w):
             rgb_01 = F.interpolate(rgb_01, size=(h, w), mode='bilinear', align_corners=False)
@@ -906,6 +918,12 @@ class PixelImage(DifferentiableImage):
         lw = torch.tensor([0.299, 0.587, 0.114], device=pix.device, dtype=torch.float32).view(3, 1, 1)
         val = (pix * lw).sum(dim=0).clamp(0.0, 1.0)  # [h, w]
         self.value.copy_(val)
+
+        # If all palette columns are identical (unrandomized greyscale ramp), keep healthy
+        # uniform [0, 1] palette-choice logits so all K palettes can specialize immediately.
+        if not random_pallet and not self.use_pallet_target:
+            self.tensor.uniform_()
+            return
 
         S = self.pallet_size
         gamma = float(self.current_gamma) if float(self.current_gamma) > 0 else 1.0
@@ -919,8 +937,11 @@ class PixelImage(DifferentiableImage):
             y1 = min(h, y0 + chunk)
             cand = pal_srgb[row[y0:y1]]  # [r, w, K, 3]
             d2 = (cand - pix_hwc[y0:y1].unsqueeze(2)).square().sum(dim=-1)  # [r, w, K]
-            # Tiny jitter breaks ties cleanly across identical columns (e.g. unrandomized greyscale palette)
-            d2 = d2 + 1e-4 * torch.rand_like(d2)
-            dmax = d2.amax(dim=-1, keepdim=True).clamp_min(1e-6)
-            logits = (1.0 - d2 / dmax).clamp(0.0, 1.0)  # [r, w, K]
+            dmin = d2.amin(dim=-1, keepdim=True)
+            dmax = d2.amax(dim=-1, keepdim=True)
+            span = dmax - dmin
+            # Min-max normalize to full [0, 1] (best column = 1.0, worst = 0.0, mean ~0.5);
+            # fall back to uniform [0, 1] wherever all columns have identical colour.
+            norm_logits = (1.0 - (d2 - dmin) / span.clamp_min(1e-6)).clamp(0.0, 1.0)
+            logits = torch.where(span > 1e-4, norm_logits, torch.rand_like(d2))
             self.tensor[:, y0:y1, :].copy_(logits.permute(2, 0, 1))
