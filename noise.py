@@ -8,7 +8,8 @@ import torch
 from torch.nn import functional as F
 
 INIT_NOISE_MODES = (
-    "Uniform (default)",
+    "Default",
+    "Uniform",
     "Pink (1/f)",
     "Brown (1/f²)",
     "Blue (high-freq)",
@@ -123,10 +124,14 @@ def generate_starting_noise(
     elif mode == "Gaussian":
         x = torch.randn((1, c, h, w), device=device, dtype=torch.float32)
     else:
-        # Uniform (default)
-        x = torch.rand((1, c, h, w), device=device, dtype=torch.float32)
+        # Uniform flat sRGB noise in [-1, 1] scaled by contrast & color mode
+        x = torch.rand((1, c, h, w), device=device, dtype=torch.float32) * 2.0 - 1.0
         if c == 1:
             x = x.expand(1, 3, h, w).contiguous()
+        elif c_mode == "Palette":
+            luma = 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+            x = luma * 0.65 + x * 0.35
+        x = 0.5 + x * (0.5 * max(0.05, float(contrast)))
         m = max(0.0, min(1.0, float(mix)))
         if m < 0.999:
             x = 0.5 * (1.0 - m) + x * m
