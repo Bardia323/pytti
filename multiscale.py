@@ -1,4 +1,5 @@
 """Precondition the CLIP branch before PyTTI's palette decoder backward."""
+import math
 import torch
 from torch.nn import functional as F
 
@@ -75,6 +76,46 @@ def multiscale_gradient(grad, adaptive=0.0):
         except Exception:
             _MS_COMPILED = _multiscale_gradient_raw
     return _multiscale_gradient_raw(grad, adaptive)
+
+
+@torch.no_grad()
+def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0):
+    """Layered-music RGB multiscale gradient: coarsest octave enters first, finer octaves fade in
+    smoothly in overlapping windows, and all octaves continue playing together in RMS-balanced RGB
+    harmony (no palette-logit pooling, no high-freq noise blowup)."""
+    g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
+    rms = g.square().mean().sqrt()
+    levels = [g]
+    for _ in range(4):
+        if min(levels[-1].shape[-2:]) < 16:
+            break
+        levels.append(F.avg_pool2d(levels[-1], 2, 2, ceil_mode=True))
+    n = len(levels)
+    if n == 1:
+        return grad
+    adaptive = max(0.0, min(1.0, float(adaptive)))
+    st = max(0, int(step))
+    acc = None
+    for k in range(n - 1, -1, -1):
+        idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
+        if idx == 0:
+            enter = 1.0
+        else:
+            t0 = idx * 8
+            prog = max(0.0, min(1.0, (st - t0) / 14.0))
+            enter = 0.5 * (1.0 - math.cos(math.pi * prog))
+        if acc is not None:
+            acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
+        if enter <= 1e-6:
+            continue
+        field = levels[k]
+        gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(2 ** k))
+        contrib = field * (gain * (0.82 ** k) * enter)
+        acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
+    if acc is None:
+        return grad
+    acc.mul_(rms / acc.square().mean().sqrt().clamp_min(1e-20))
+    return acc.to(grad.dtype)
 
 
 def nesterov_update(p, g, m, v, lr, bc1, bc2_sqrt, beta1, beta2, eps, bounded, value_plane=False):
