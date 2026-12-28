@@ -118,6 +118,7 @@ def compute_fuzzy_band_lrs(
     is_static=False,
     band_plateaus=None,
     loss_val=None,
+    overlap=0.5,
 ):
     """Compute per-band LR multipliers (coarse -> fine) and active-band effective LR multiplier.
 
@@ -139,10 +140,10 @@ def compute_fuzzy_band_lrs(
                                   plateau_tracker=pt, loss_val=loss_val)
         return [m], m
 
+    from pytti.multiscale import fuzzy_band_schedule
     st = max(0, int(step))
     H = max(16.0, float(horizon or 120))
-    span = max(8.0, 0.35 * H)
-    fade = max(2.0, 0.35 * span)
+    ov = max(0.0, min(1.0, float(overlap)))
 
     use_frame = (
         not is_static
@@ -161,19 +162,14 @@ def compute_fuzzy_band_lrs(
         if use_frame:
             ftotal = float(max(1, int(frame_step_total)))
             fidx = float(max(0, int(frame_step_idx)))
-            t0 = 0.0 if (idx == 0 or ftotal < 5.0) else 0.25 * ftotal * (idx / float(n))
+            t0 = 0.0 if (idx == 0 or ftotal < 5.0 or ov >= 0.999) else (0.50 * (1.0 - ov)) * ftotal * (idx / float(n))
             enter = 1.0
             local_step = max(0.0, fidx - t0)
             local_total = max(1.0, ftotal - t0)
             not_yet = fidx < t0
             reset_now = fidx <= 0.0
         else:
-            t0 = 0.0 if idx == 0 else span * (idx / float(n)) * 0.65
-            if idx == 0:
-                enter = 1.0
-            else:
-                prog = max(0.0, min(1.0, (float(st) - t0) / fade))
-                enter = 0.5 * (1.0 - math.cos(math.pi * prog))
+            t0, enter = fuzzy_band_schedule(idx, n, st, H, overlap=ov)
             local_step = max(0.0, float(st) - t0)
             local_total = max(1.0, H - t0)
             not_yet = float(st) < t0

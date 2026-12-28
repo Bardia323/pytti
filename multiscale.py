@@ -91,15 +91,37 @@ def fuzzy_num_bands(h, w):
     return n
 
 
+def fuzzy_band_schedule(idx, n, step, horizon, overlap=0.5):
+    """Return (t0, enter) for octave `idx` (0 = coarsest .. n-1 = finest).
+
+    overlap in [0, 1]:
+      - 1.0 (100%): all octaves run together from step 0 (t0 = 0, enter = 1.0).
+      - 0.5 (50%, default): layered-music staggered overlap (span = 0.35 * H).
+      - 0.0 (0%): sequential coarse -> fine entrances with minimal temporal overlap.
+    """
+    ov = max(0.0, min(1.0, float(overlap)))
+    if idx == 0 or ov >= 0.999 or n <= 1:
+        return 0.0, 1.0
+    stagger = 1.0 - ov
+    H = max(16.0, float(horizon or 120))
+    span = max(4.0, (0.70 * stagger) * H)
+    frac = 0.45 + 0.40 * stagger
+    fade = max(2.0, span * (0.20 + 0.30 * ov))
+    t0 = span * (idx / float(n)) * frac
+    prog = max(0.0, min(1.0, (float(step) - t0) / fade))
+    enter = 0.5 * (1.0 - math.cos(math.pi * prog))
+    return t0, enter
+
+
 @torch.no_grad()
-def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=None):
+def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=None, overlap=0.5):
     """Layered-music RGB multiscale gradient with auto-scaled entrance horizon.
 
     Coarsest octave enters at step 0, each finer octave fades in smoothly over overlapping
-    windows auto-scaled to `horizon` (draft_steps / auto_scene_steps / pre_animation_steps /
-    steps_per_frame), and once entered all octaves continue playing together in RMS-balanced
-    RGB harmony. When `band_lrs` is provided (length n, coarse -> fine), each frequency band
-    is weighted by its own LR schedule multiplier from [floor_mult, peak_mult].
+    windows auto-scaled to `horizon` and controlled by `overlap` in [0, 1] (0 = sequential
+    coarse->fine, 0.5 = layered-music overlap, 1.0 = all octaves simultaneously from step 0).
+    When `band_lrs` is provided (length n, coarse -> fine), each frequency band is weighted
+    by its own LR schedule multiplier from [floor_mult, peak_mult].
     """
     g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
     rms = g.square().mean().sqrt()
@@ -113,17 +135,10 @@ def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=
         return grad
     adaptive = max(0.0, min(1.0, float(adaptive)))
     st = max(0, int(step))
-    span = max(8.0, 0.35 * max(16.0, float(horizon or 120)))
-    fade = max(2.0, 0.35 * span)
     acc = None
     for k in range(n - 1, -1, -1):
         idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
-        if idx == 0:
-            enter = 1.0
-        else:
-            t0 = span * (idx / float(n)) * 0.65
-            prog = max(0.0, min(1.0, (st - t0) / fade))
-            enter = 0.5 * (1.0 - math.cos(math.pi * prog))
+        _, enter = fuzzy_band_schedule(idx, n, st, horizon, overlap=overlap)
         if acc is not None:
             acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
         if enter <= 1e-6:
