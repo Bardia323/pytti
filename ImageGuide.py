@@ -78,12 +78,14 @@ class FastAdam(optim.Optimizer):
         loss = closure() if closure is not None else None
         for group in self.param_groups:
             b1, b2 = group["betas"]
-            multiscale = group.get("precond") == "multiscale"
+            precond_mode = group.get("precond", "none")
+            multiscale = precond_mode == "multiscale"
+            fuzzy = precond_mode == "fuzzy"
             sanitize = bool(group.get("sanitize", False))
             bounded = bool(group.get("bounded", False))
             lr_val = float(group["lr"])
             eps_val = float(group["eps"])
-            if multiscale:
+            if multiscale or fuzzy:
                 # Changes in crop content and camera moves make a long
                 # variance history stale. Retain per-entry palette scaling.
                 b2 = min(b2, 0.99)
@@ -91,29 +93,30 @@ class FastAdam(optim.Optimizer):
                 if p.grad is None:
                     continue
                 st = self.state[p]
-                mode = group.get("precond", "none")
-                if not multiscale and (mode not in ("pyramid", "block") or p.dim() < 2
+                mode = precond_mode
+                if not multiscale and (mode not in ("pyramid", "block", "fuzzy") or p.dim() < 2
                                        or min(p.shape[-2:]) < 32 or not getattr(p, "_pytti_precond", True)):
                     mode = "none"
                 if st and st.get("mode", "none") != mode:
                     st.clear()                                  # switched preconditioner: fresh moments
-                if mode in ("pyramid", "block"):
+                if mode in ("pyramid", "block", "fuzzy"):
                     if sanitize:
                         torch.nan_to_num_(p.grad, nan=0.0, posinf=0.0, neginf=0.0)
                     self._precond_step(p, st, group, mode, b1, b2)
                     continue
+                use_nesterov = multiscale or fuzzy
                 if not st:
-                    if multiscale:
+                    if use_nesterov:
                         st["mode"] = mode
                     st["step"] = 0
                     st["exp_avg"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                     st["exp_avg_sq"] = torch.zeros_like(p, memory_format=torch.preserve_format)
                 st["step"] += 1
                 t = st["step"]
-                bc1_val = 1.0 - b1 ** (t + int(multiscale))
+                bc1_val = 1.0 - b1 ** (t + int(use_nesterov))
                 bc2_val = math.sqrt(1.0 - b2 ** t)
                 p_lr = lr_val * float(group.get("pallet_lr_scale", 1.0)) if getattr(p, "_pytti_pallet", False) else lr_val
-                value_plane = bool(multiscale and getattr(p, "_pytti_value", False))
+                value_plane = bool(use_nesterov and getattr(p, "_pytti_value", False))
                 # Vectorized float4 CUDA single-pass step: fuses sanitize + adam/nesterov + bounded + clamp!
                 if (
                     cuda_ops is not None
@@ -130,7 +133,7 @@ class FastAdam(optim.Optimizer):
                     cuda_ops.fused_opt_step(
                         p, p.grad, st["exp_avg"], st["exp_avg_sq"],
                         p_lr, bc1_val, bc2_val, float(b1), float(b2), eps_val,
-                        multiscale, bounded, sanitize, int(c_mode), float(c_lo), float(c_hi),
+                        use_nesterov, bounded, sanitize, int(c_mode), float(c_lo), float(c_hi),
                     )
                     if c_mode:
                         p._pytti_clamped_ver = p._version
@@ -140,7 +143,7 @@ class FastAdam(optim.Optimizer):
                 self._lr.fill_(p_lr)
                 self._bc1.fill_(bc1_val)
                 self._bc2.fill_(bc2_val)
-                if multiscale:
+                if use_nesterov:
                     if _NESTEROV_KERNEL is None:
                         from pytti.multiscale import nesterov_update
                         _NESTEROV_KERNEL = torch.compile(nesterov_update, dynamic=False)
@@ -162,6 +165,15 @@ class FastAdam(optim.Optimizer):
                 for k, (h, w) in enumerate(_pyr_sizes(H, W)):
                     st[f"m{k}"] = g.new_zeros(g.shape[0], 1, h, w)
                     st[f"v{k}"] = g.new_zeros(g.shape[0], 1, h, w)
+            elif mode == "fuzzy":
+                hl, wl = max(1, -(-H // 8)), max(1, -(-W // 8))
+                hm, wm = max(1, -(-H // 2)), max(1, -(-W // 2))
+                st["m_low"] = g.new_zeros(g.shape[0], 1, hl, wl)
+                st["v_low"] = g.new_zeros(g.shape[0], 1, hl, wl)
+                st["m_mid"] = g.new_zeros(g.shape[0], 1, hm, wm)
+                st["v_mid"] = g.new_zeros(g.shape[0], 1, hm, wm)
+                st["m_high"] = g.new_zeros(g.shape[0], 1, H, W)
+                st["v_high"] = g.new_zeros(g.shape[0], 1, H, W)
             else:
                 st["exp_avg"] = torch.zeros_like(p)
                 st["v_block"] = g.new_zeros(g.shape[0], 1, -(-H // _BLOCK), -(-W // _BLOCK))
@@ -169,6 +181,46 @@ class FastAdam(optim.Optimizer):
         t = st["step"]
         bc1, bc2 = 1 - b1 ** t, math.sqrt(1 - b2 ** t)
         eps, bounded = float(group["eps"]), bool(group.get("bounded"))
+        if mode == "fuzzy":
+            # Fuzzy-parallel 3-band Laplacian optimizer: coarse, mid, and fine frequencies each keep
+            # independent Nesterov Adam moments and softly overlapping per-band step weights so mid & fine
+            # details settle in parallel with broad structure from step 1 instead of waiting for global LR decay.
+            bc1_n = 1.0 - float(b1) ** (t + 1)
+            g_low_ds = F.avg_pool2d(g, 8, ceil_mode=True)
+            g_low_up = F.interpolate(g_low_ds, size=(H, W), mode="bilinear", align_corners=False)
+            g_mid_ds = F.avg_pool2d(g - g_low_up, 2, ceil_mode=True)
+            g_mid_up = F.interpolate(g_mid_ds, size=(H, W), mode="bilinear", align_corners=False)
+            g_high = g - g_low_up - g_mid_up
+
+            def _nesterov_band(gb, mb, vb):
+                mb.lerp_(gb, 1.0 - float(b1))
+                vb.mul_(float(b2)).addcmul_(gb, gb, value=1.0 - float(b2))
+                pred = torch.lerp(mb, gb, 1.0 - float(b1))
+                u = (pred / bc1_n) / (vb.sqrt() / bc2 + eps)
+                return u.clamp(-1.0, 1.0) if bounded else u
+
+            u_low = F.interpolate(_nesterov_band(g_low_ds, st["m_low"], st["v_low"]),
+                                  size=(H, W), mode="bilinear", align_corners=False)
+            u_mid = F.interpolate(_nesterov_band(g_mid_ds, st["m_mid"], st["v_mid"]),
+                                  size=(H, W), mode="bilinear", align_corners=False)
+            u_high = _nesterov_band(g_high, st["m_high"], st["v_high"])
+
+            s_low = 1.0 - math.exp(-t / 18.0)
+            s_mid = 1.0 - math.exp(-t / 35.0)
+            s_high = 1.0 - math.exp(-t / 60.0)
+            w_low = 0.55 + 0.80 * (1.0 - s_low)
+            w_mid = 0.70 + 0.45 * (4.0 * s_mid * (1.0 - s_mid))
+            w_high = 0.35 + 0.25 * (4.0 * s_high * (1.0 - s_high))
+            step = (w_low * u_low + w_mid * u_mid + w_high * u_high).mul_(1.0 / 2.2).view_as(p)
+            if getattr(p, "_pytti_value", False):
+                padded = F.pad(p[None, None], (1, 1, 1, 1), "replicate")[0, 0]
+                left, right = padded[1:-1, :-2], padded[1:-1, 2:]
+                up, down = padded[:-2, 1:-1], padded[2:, 1:-1]
+                horiz = p.clamp(torch.minimum(left, right), torch.maximum(left, right))
+                vert = p.clamp(torch.minimum(up, down), torch.maximum(up, down))
+                step = step + 2.5 * (2.0 * p - horiz - vert)
+            p.sub_(step.clamp(-1.0, 1.0) if bounded else step, alpha=float(group["lr"]))
+            return
         if mode == "pyramid":
             n = len(_pyr_sizes(H, W))
             total = None
