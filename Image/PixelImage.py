@@ -876,3 +876,22 @@ class PixelImage(DifferentiableImage):
             return
         if random_pallet:
             self.pallet.uniform_(to=self.pallet_inertia)
+
+    @torch.no_grad()
+    def encode_starting_noise(self, rgb_01, random_pallet=False):
+        """Initialize the canvas from a [1, 3, h, w] sRGB starting-noise tensor in [0, 1]."""
+        if self.auto_colour:
+            h, w = self.lab.shape[-2:]
+            if rgb_01.shape[-2:] != (h, w):
+                rgb_01 = F.interpolate(rgb_01, size=(h, w), mode='bilinear', align_corners=False)
+            rgb_flat = rgb_01[0].clamp(0.0, 1.0).permute(1, 2, 0).reshape(h * w, 3)
+            self.lab.copy_(_srgb_to_oklab(rgb_flat).view(h, w, 3).permute(2, 0, 1))
+            self.value.uniform_()
+            self.tensor.uniform_()
+            self._project_state()
+            self._fit_centres(self._flat_lab())
+            return
+        self.encode_random(random_pallet=random_pallet)
+        from PIL import Image
+        arr = rgb_01[0].clamp(0.0, 1.0).permute(1, 2, 0).mul(255.0).round().byte().cpu().numpy()
+        self.encode_image(Image.fromarray(arr, mode='RGB'), smart_encode=True)

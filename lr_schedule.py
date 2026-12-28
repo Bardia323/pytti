@@ -63,10 +63,10 @@ def anneal_multiplier(step_idx, total_steps, mode="Cosine decay", peak_mult=1.8,
     """Within-frame LR multiplier at step ``step_idx`` of ``total_steps``."""
     hi = max(0.05, float(peak_mult))
     lo = max(0.01, min(hi, float(floor_mult)))
-    T = max(1, int(total_steps))
-    if T <= 1:
+    T = max(1.0, float(total_steps))
+    if T <= 1.0:
         return 0.5 * (hi + lo)
-    u = max(0.0, min(1.0, float(step_idx) / float(T - 1)))
+    u = max(0.0, min(1.0, float(step_idx) / (T - 1.0)))
 
     if mode == "Cosine decay":
         # Smooth cosine from hi (step 0) -> lo (step T-1); mean = (hi + lo) / 2
@@ -104,3 +104,104 @@ def compute_lr_multiplier(
                                       start_mult=peak_mult, floor_mult=floor_mult)
     return anneal_multiplier(step_idx, total_steps, mode=mode,
                              peak_mult=peak_mult, floor_mult=floor_mult)
+
+
+def compute_fuzzy_band_lrs(
+    mode,
+    step,
+    horizon,
+    n_bands,
+    peak_mult=1.8,
+    floor_mult=0.2,
+    frame_step_idx=None,
+    frame_step_total=None,
+    is_static=False,
+    band_plateaus=None,
+    loss_val=None,
+):
+    """Compute per-band LR multipliers (coarse -> fine) and active-band effective LR multiplier.
+
+    Preserves fuzzy's exact layered-music entrance schedule while letting the adaptive LR
+    schedule (`peak_mult` -> `floor_mult`) govern each frequency band's own LR envelope from
+    the moment that band enters. Returns ``(band_lrs, eff_mult)``.
+    """
+    n = max(1, int(n_bands))
+    if not mode or mode == "Off":
+        return [1.0] * n, 1.0
+
+    hi = max(0.05, float(peak_mult))
+    lo = max(0.01, min(hi, float(floor_mult)))
+    if n == 1:
+        pt = band_plateaus[0] if band_plateaus else None
+        st_idx = int(step) if (is_static or frame_step_idx is None) else int(frame_step_idx)
+        st_tot = int(horizon or 120) if (is_static or not frame_step_total) else int(frame_step_total)
+        m = compute_lr_multiplier(mode, st_idx, st_tot, peak_mult=hi, floor_mult=lo,
+                                  plateau_tracker=pt, loss_val=loss_val)
+        return [m], m
+
+    st = max(0, int(step))
+    H = max(16.0, float(horizon or 120))
+    span = max(8.0, 0.35 * H)
+    fade = max(2.0, 0.35 * span)
+
+    use_frame = (
+        not is_static
+        and st >= H
+        and frame_step_idx is not None
+        and frame_step_total is not None
+        and int(frame_step_total) > 1
+    )
+
+    band_lrs = []
+    w_sum = 0.0
+    wm_sum = 0.0
+
+    for idx in range(n):
+        k = (n - 1) - idx  # matches multiscale_gradient_fuzzy octave exponent
+        if use_frame:
+            ftotal = float(max(1, int(frame_step_total)))
+            fidx = float(max(0, int(frame_step_idx)))
+            t0 = 0.0 if (idx == 0 or ftotal < 5.0) else 0.25 * ftotal * (idx / float(n))
+            enter = 1.0
+            local_step = max(0.0, fidx - t0)
+            local_total = max(1.0, ftotal - t0)
+            not_yet = fidx < t0
+            reset_now = fidx <= 0.0
+        else:
+            t0 = 0.0 if idx == 0 else span * (idx / float(n)) * 0.65
+            if idx == 0:
+                enter = 1.0
+            else:
+                prog = max(0.0, min(1.0, (float(st) - t0) / fade))
+                enter = 0.5 * (1.0 - math.cos(math.pi * prog))
+            local_step = max(0.0, float(st) - t0)
+            local_total = max(1.0, H - t0)
+            not_yet = float(st) < t0
+            reset_now = st <= 0
+
+        if mode == "Plateau adaptive":
+            pt = band_plateaus[idx] if (band_plateaus is not None and idx < len(band_plateaus)) else None
+            if pt is None:
+                m = anneal_multiplier(local_step, local_total, mode="Cosine decay",
+                                      peak_mult=hi, floor_mult=lo)
+            elif not_yet:
+                if reset_now:
+                    pt.reset(hi)
+                m = hi
+            else:
+                m = pt.update(int(local_step), max(1, int(round(local_total))), loss_val,
+                              start_mult=hi, floor_mult=lo)
+        else:
+            m = anneal_multiplier(local_step, local_total, mode=mode,
+                                  peak_mult=hi, floor_mult=lo)
+
+        m = max(lo, min(hi, float(m)))
+        band_lrs.append(m)
+        w = enter * (0.82 ** k)
+        if w > 1e-6:
+            w_sum += w
+            wm_sum += w * m
+
+    eff_mult = (wm_sum / w_sum) if w_sum > 1e-12 else band_lrs[0]
+    eff_mult = max(lo, min(hi, float(eff_mult)))
+    return band_lrs, eff_mult

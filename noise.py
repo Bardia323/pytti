@@ -1,160 +1,149 @@
-"""Spatially-structured, gradient-RMS-calibrated RGB noise injection for PyTTI optimization.
+"""Structured starting-canvas noise generators for PyTTI Studio.
 
-Supports multiple noise types (Pink 1/f, Brown 1/f², Blue, Pyramid, Curl, White) with
-scale, temporal persistence (AR(1) coherent drift), channel mode (RGB / Luma / Chroma),
-and optional step-horizon fade-out.
+Generates visually distinct, resolution-independent [1, 3, h, w] sRGB tensors in [0, 1]
+for initializing PixelImage at step 0, Reset, and Retry Draft.
 """
 import math
 import torch
-import torch.nn.functional as F
+from torch.nn import functional as F
 
-NOISE_MODES = (
-    "Off",
+INIT_NOISE_MODES = (
+    "Uniform (default)",
     "Pink (1/f)",
     "Brown (1/f²)",
     "Blue (high-freq)",
-    "Pyramid (multiscale)",
+    "Perlin / fBm",
+    "Turbulence",
     "Curl (swirl)",
-    "White (Gaussian)",
+    "Voronoi",
+    "Gaussian",
 )
 
-_FREQ_CACHE = {}
-_PREV_NOISE = {}  # (mode, shape, color) -> unit-RMS tensor for temporal persistence
+
+def _fft_shaped(c, h, w, exponent, scale, device, highpass=False):
+    raw = torch.randn((1, c, h, w), device=device, dtype=torch.float32)
+    spec = torch.fft.rfft2(raw, norm="ortho")
+    fy = torch.fft.fftfreq(h, device=device, dtype=torch.float32)[:, None]
+    fx = torch.fft.rfftfreq(w, device=device, dtype=torch.float32)[None, :]
+    r = torch.sqrt(fx * fx + fy * fy)
+    s = max(0.1, float(scale))
+    if highpass:
+        filt = r / (r + 0.15 / s)
+    else:
+        f_cut = (0.025 if exponent <= 1.2 else 0.035) / s
+        filt = (r + f_cut).pow(-float(exponent))
+    filt[0, 0] = 0.0
+    return torch.fft.irfft2(spec * filt, s=(h, w), norm="ortho")
 
 
-def _freq_radius(h: int, w: int, device: torch.device) -> torch.Tensor:
-    key = (h, w, device)
-    r = _FREQ_CACHE.get(key)
-    if r is None:
-        fy = torch.fft.fftfreq(h, device=device).view(-1, 1)
-        fx = torch.fft.rfftfreq(w, device=device).view(1, -1)
-        r = torch.sqrt(fy * fy + fx * fx).clamp_min(1.0 / max(h, w))
-        if len(_FREQ_CACHE) > 16:
-            _FREQ_CACHE.clear()
-        _FREQ_CACHE[key] = r
-    return r
+def _fbm_pyramid(c, h, w, scale, octaves, device, folded=False):
+    s = max(0.1, float(scale))
+    n_oct = max(1, min(6, int(octaves)))
+    base = max(2, int(round(min(h, w) / (32.0 * s))))
+    acc = torch.zeros((1, c, h, w), device=device, dtype=torch.float32)
+    amp = 1.0
+    for o in range(n_oct):
+        gh = max(2, min(h, int(round(base * (h / float(min(h, w))) * (2 ** o)))))
+        gw = max(2, min(w, int(round(base * (w / float(min(h, w))) * (2 ** o)))))
+        grid = torch.randn((1, c, gh, gw), device=device, dtype=torch.float32)
+        up = F.interpolate(grid, size=(h, w), mode="bilinear", align_corners=False)
+        if folded:
+            up = up.abs()
+        acc = acc + up * amp
+        amp *= 0.55
+    return acc
 
 
-def _spectral_noise(shape, device, exponent: float, scale: float = 1.0) -> torch.Tensor:
-    """Generate unit-RMS 2D noise with radial amplitude spectrum ~ f^exponent, shifted by `scale`."""
-    B, C, H, W = shape
-    white = torch.randn(B, C, H, W, device=device, dtype=torch.float32)
-    spec = torch.fft.rfft2(white)
-    r = _freq_radius(H, W, device)
-    s = max(0.25, min(4.0, float(scale)))
-    filt = r.pow(exponent)
-    if s > 1.01:
-        # Larger scale -> attenuate higher frequencies smoothly (broader features)
-        f_cut = 0.5 / s
-        filt = filt * torch.exp(-0.5 * (r / f_cut).square())
-    elif s < 0.99:
-        # Smaller scale -> attenuate lower frequencies smoothly (finer features)
-        f_cut = 0.08 / s
-        filt = filt * (1.0 - torch.exp(-0.5 * (r / f_cut).square()))
-    filt[0, 0] = 0.0  # zero DC so noise never shifts overall brightness/color
-    out = torch.fft.irfft2(spec * filt[None, None], s=(H, W))
-    return out / out.square().mean().sqrt().clamp_min(1e-8)
+def _curl_noise(c, h, w, scale, octaves, device):
+    psi = _fbm_pyramid(c, h, w, scale=max(0.2, float(scale) * 1.4), octaves=octaves, device=device)
+    dy = F.pad(psi[:, :, 1:, :] - psi[:, :, :-1, :], (0, 0, 0, 1))
+    dx = F.pad(psi[:, :, :, 1:] - psi[:, :, :, :-1], (0, 1, 0, 0))
+    if c == 1:
+        return dy - dx
+    return torch.cat([dy[:, 0:1], -dx[:, 1:2], 0.7071 * (dy[:, 2:3] - dx[:, 2:3])], dim=1)
 
 
-def _pyramid_noise(shape, device, scale: float = 1.0) -> torch.Tensor:
-    """Multi-octave bilinear spatial pyramid noise (Perlin-like organic texture)."""
-    B, C, H, W = shape
-    s = max(0.25, min(4.0, float(scale)))
-    acc = torch.zeros(B, C, H, W, device=device, dtype=torch.float32)
-    weight = 1.0
-    for base_stride in (16, 8, 4, 2, 1):
-        stride = max(1, int(round(base_stride * s)))
-        hs, ws = max(2, -(-H // stride)), max(2, -(-W // stride))
-        n = torch.randn(B, C, hs, ws, device=device, dtype=torch.float32)
-        if hs != H or ws != W:
-            n = F.interpolate(n, size=(H, W), mode="bilinear", align_corners=False)
-        acc.add_(n, alpha=weight)
-        weight *= 0.65
-    acc.sub_(acc.mean(dim=(-2, -1), keepdim=True))
-    return acc / acc.square().mean().sqrt().clamp_min(1e-8)
-
-
-def _curl_noise(shape, device, scale: float = 1.0) -> torch.Tensor:
-    """Divergence-free 2D curl noise derived from a smooth 1/f^1.5 streamfunction."""
-    B, C, H, W = shape
-    psi = _spectral_noise((B, C, H, W), device, exponent=-1.5, scale=scale)
-    dpsi_dy = torch.roll(psi, -1, dims=-2) - torch.roll(psi, 1, dims=-2)
-    dpsi_dx = torch.roll(psi, -1, dims=-1) - torch.roll(psi, 1, dims=-1)
-    ang = torch.rand(B, C, 1, 1, device=device) * (2.0 * math.pi)
-    out = dpsi_dy * torch.cos(ang) - dpsi_dx * torch.sin(ang)
-    out.sub_(out.mean(dim=(-2, -1), keepdim=True))
-    return out / out.square().mean().sqrt().clamp_min(1e-8)
-
-
-def _shape_channels(n: torch.Tensor, color: str) -> torch.Tensor:
-    if n.shape[1] != 3:
-        return n
-    if color == "Luma":
-        luma = n.mean(dim=1, keepdim=True).expand_as(n)
-        return luma / luma.square().mean().sqrt().clamp_min(1e-8)
-    if color == "Chroma":
-        ch = n - n.mean(dim=1, keepdim=True)
-        return ch / ch.square().mean().sqrt().clamp_min(1e-8)
-    return n
+def _voronoi_noise(c, h, w, scale, device):
+    s = max(0.1, float(scale))
+    cell = max(8.0, 48.0 * s)
+    k = max(6, min(512, int(round((h * w) / (cell * cell)))))
+    # Evaluate on a grid capped at 256px on the long side and upsample smoothly if larger
+    eh, ew = h, w
+    if max(h, w) > 256:
+        r = 256.0 / float(max(h, w))
+        eh, ew = max(16, int(round(h * r))), max(16, int(round(w * r)))
+    ys = torch.linspace(0.0, 1.0, eh, device=device, dtype=torch.float32)
+    xs = torch.linspace(0.0, 1.0, ew, device=device, dtype=torch.float32)
+    gy, gx = torch.meshgrid(ys, xs, indexing="ij")
+    pts_grid = torch.stack([gy.reshape(-1), gx.reshape(-1)], dim=-1)  # [eh*ew, 2]
+    chans = []
+    for _ in range(c):
+        centers = torch.rand((k, 2), device=device, dtype=torch.float32)
+        dists = torch.cdist(pts_grid, centers)  # [eh*ew, k]
+        top2 = torch.topk(dists, k=2, dim=-1, largest=False).values
+        field = (top2[:, 1] - top2[:, 0]).view(1, 1, eh, ew)
+        chans.append(field)
+    out = torch.cat(chans, dim=1)
+    if (eh, ew) != (h, w):
+        out = F.interpolate(out, size=(h, w), mode="bilinear", align_corners=False)
+    return out
 
 
 @torch.no_grad()
-def apply_gradient_noise(
-    grad: torch.Tensor,
-    mode: str,
-    strength: float,
-    scale: float = 1.0,
-    persist: float = 0.0,
-    color: str = "RGB",
-    decay: float = 0.0,
-    step: int = 0,
-    horizon: int = 120,
-) -> torch.Tensor:
-    """Inject structured RGB noise calibrated to `eff_strength * rms(grad)`."""
-    if not mode or mode == "Off" or strength <= 0.0:
-        return grad
-    eff_strength = float(strength)
-    dec = max(0.0, min(1.0, float(decay or 0.0)))
-    if dec > 0.0:
-        prog = max(0.0, min(1.0, float(max(0, int(step))) / max(1.0, float(horizon or 120))))
-        # Smooth cosine taper down to (1 - dec) * strength over the horizon
-        taper = 1.0 - dec * (0.5 * (1.0 - math.cos(math.pi * prog)))
-        eff_strength *= taper
-        if eff_strength <= 1e-6:
-            return grad
-    g = grad.float()
-    rms = g.square().mean().sqrt()
-    if rms < 1e-12:
-        return grad
-    shape, dev = g.shape, g.device
+def generate_starting_noise(
+    h,
+    w,
+    mode="Pink (1/f)",
+    scale=1.0,
+    contrast=1.0,
+    octaves=4,
+    color="RGB",
+    mix=1.0,
+    device="cuda",
+):
+    """Generate a [1, 3, h, w] sRGB starting-canvas noise tensor in [0, 1]."""
+    h, w = max(4, int(h)), max(4, int(w))
+    c_mode = str(color or "RGB")
+    c = 1 if c_mode == "Grayscale" else 3
+
     if mode == "Pink (1/f)":
-        n = _spectral_noise(shape, dev, exponent=-1.0, scale=scale)
+        x = _fft_shaped(c, h, w, exponent=1.0, scale=scale, device=device)
     elif mode == "Brown (1/f²)":
-        n = _spectral_noise(shape, dev, exponent=-2.0, scale=scale)
+        x = _fft_shaped(c, h, w, exponent=2.0, scale=scale, device=device)
     elif mode == "Blue (high-freq)":
-        n = _spectral_noise(shape, dev, exponent=1.0, scale=scale)
-    elif mode == "Pyramid (multiscale)":
-        n = _pyramid_noise(shape, dev, scale=scale)
+        x = _fft_shaped(c, h, w, exponent=1.0, scale=scale, device=device, highpass=True)
+    elif mode == "Perlin / fBm":
+        x = _fbm_pyramid(c, h, w, scale=scale, octaves=octaves, device=device, folded=False)
+    elif mode == "Turbulence":
+        x = _fbm_pyramid(c, h, w, scale=scale, octaves=octaves, device=device, folded=True)
     elif mode == "Curl (swirl)":
-        n = _curl_noise(shape, dev, scale=scale)
-    else:  # "White (Gaussian)"
-        n = torch.randn(shape, device=dev, dtype=torch.float32)
-
-    n = _shape_channels(n, str(color or "RGB"))
-
-    rho = max(0.0, min(0.98, float(persist or 0.0)))
-    if rho > 0.0:
-        key = (mode, tuple(shape), str(color or "RGB"), dev)
-        prev = _PREV_NOISE.get(key)
-        if prev is not None and prev.shape == n.shape and prev.device == dev:
-            # Variance-preserving AR(1) temporal blend so RMS stays exactly 1.0
-            n = prev * rho + n * math.sqrt(max(1e-6, 1.0 - rho * rho))
-            n = n / n.square().mean().sqrt().clamp_min(1e-8)
-        if len(_PREV_NOISE) > 8:
-            _PREV_NOISE.clear()
-        _PREV_NOISE[key] = n.detach()
+        x = _curl_noise(c, h, w, scale=scale, octaves=octaves, device=device)
+    elif mode == "Voronoi":
+        x = _voronoi_noise(c, h, w, scale=scale, device=device)
+    elif mode == "Gaussian":
+        x = torch.randn((1, c, h, w), device=device, dtype=torch.float32)
     else:
-        _PREV_NOISE.clear()
+        # Uniform (default)
+        x = torch.rand((1, c, h, w), device=device, dtype=torch.float32)
+        if c == 1:
+            x = x.expand(1, 3, h, w).contiguous()
+        m = max(0.0, min(1.0, float(mix)))
+        if m < 0.999:
+            x = 0.5 * (1.0 - m) + x * m
+        return x.clamp(0.0, 1.0)
 
-    out = g + n * (rms * eff_strength)
-    return out.to(grad.dtype)
+    if c == 1:
+        x = x.expand(1, 3, h, w).contiguous()
+    elif c_mode == "Palette":
+        luma = 0.299 * x[:, 0:1] + 0.587 * x[:, 1:2] + 0.114 * x[:, 2:3]
+        x = luma * 0.65 + x * 0.35
+
+    mean = x.mean(dim=(-2, -1), keepdim=True)
+    std = x.std(dim=(-2, -1), keepdim=True).clamp_min(1e-6)
+    x = (x - mean) / std
+    x = 0.5 + x * (0.22 * max(0.05, float(contrast)))
+
+    m = max(0.0, min(1.0, float(mix)))
+    if m < 0.999:
+        x = 0.5 * (1.0 - m) + x * m
+    return x.clamp(0.0, 1.0)

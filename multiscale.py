@@ -78,14 +78,28 @@ def multiscale_gradient(grad, adaptive=0.0):
     return _multiscale_gradient_raw(grad, adaptive)
 
 
+def fuzzy_num_bands(h, w):
+    """Exact number of RGB octave bands used by multiscale_gradient_fuzzy for shape (h, w)."""
+    n = 1
+    ch, cw = int(h), int(w)
+    for _ in range(4):
+        if min(ch, cw) < 16:
+            break
+        ch = (ch + 1) // 2
+        cw = (cw + 1) // 2
+        n += 1
+    return n
+
+
 @torch.no_grad()
-def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120):
+def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=None):
     """Layered-music RGB multiscale gradient with auto-scaled entrance horizon.
 
     Coarsest octave enters at step 0, each finer octave fades in smoothly over overlapping
     windows auto-scaled to `horizon` (draft_steps / auto_scene_steps / pre_animation_steps /
     steps_per_frame), and once entered all octaves continue playing together in RMS-balanced
-    RGB harmony. Fully compatible with Adaptive LR schedules and Auto optimal budget.
+    RGB harmony. When `band_lrs` is provided (length n, coarse -> fine), each frequency band
+    is weighted by its own LR schedule multiplier from [floor_mult, peak_mult].
     """
     g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
     rms = g.square().mean().sqrt()
@@ -114,9 +128,10 @@ def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120):
             acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
         if enter <= 1e-6:
             continue
+        bm = float(band_lrs[idx]) if (band_lrs is not None and idx < len(band_lrs)) else 1.0
         field = levels[k]
         gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(2 ** k))
-        contrib = field * (gain * (0.82 ** k) * enter)
+        contrib = field * (gain * (0.82 ** k) * enter * bm)
         acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
     if acc is None:
         return grad
