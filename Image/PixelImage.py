@@ -874,13 +874,8 @@ class PixelImage(DifferentiableImage):
             self._project_state()
             self._fit_centres(self._flat_lab())
             return
-        if not self.use_pallet_target:
-            if random_pallet:
-                self.pallet.uniform_(to=self.pallet_inertia)
-            else:
-                ramp = torch.linspace(0, self.pallet_inertia, self.pallet_size,
-                                      device=self.pallet.device, dtype=self.pallet.dtype)
-                self.pallet.copy_(ramp.view(self.pallet_size, 1, 1).expand(self.pallet_size, self.n_pallets, 3))
+        if random_pallet:
+            self.pallet.uniform_(to=self.pallet_inertia)
 
     @torch.no_grad()
     def encode_starting_noise(self, rgb_01, random_pallet=False, color_mode="RGB"):
