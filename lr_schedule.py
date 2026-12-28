@@ -205,3 +205,20 @@ def compute_fuzzy_band_lrs(
     eff_mult = (wm_sum / w_sum) if w_sum > 1e-12 else band_lrs[0]
     eff_mult = max(lo, min(hi, float(eff_mult)))
     return band_lrs, eff_mult
+
+
+def compute_motion_lr_scale(f_turn, strength=0.0, ref_turnover=0.05):
+    """Scale per-frame LR smoothly from measured 2D/3D/Fractal warp turnover `f_turn`.
+
+    - Slow motion (`f_turn < 5%`): lowers LR (< 1.0x) to preserve fine detail without churn.
+    - Fast motion (`f_turn > 5%`): boosts LR (> 1.0x) so newly exposed structure converges fast.
+    Returns `(peak_scale, floor_scale, flat_scale)`. When `strength <= 0`, returns `(1.0, 1.0, 1.0)`.
+    """
+    s = max(0.0, min(1.0, float(strength or 0.0)))
+    if s <= 1e-4 or f_turn is None:
+        return 1.0, 1.0, 1.0
+    f = max(0.005, min(1.0, float(f_turn)))
+    raw = max(0.55, min(1.85, (f / float(ref_turnover)) ** 0.35))
+    peak_scale = 1.0 + s * (raw - 1.0)
+    floor_scale = peak_scale ** 0.40
+    return peak_scale, floor_scale, peak_scale

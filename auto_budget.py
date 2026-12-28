@@ -134,6 +134,53 @@ def measure_warp_turnover(grid=None, vis=None, stabilize=1.0):
     return max(0.0, min(1.0, max(f_grid, f_vis)))
 
 
+def compute_spatial_lr_map(grid=None, vis=None, strength=0.0, size=64):
+    """Build a smooth [1, 1, size, size] per-pixel LR weight map from a 2D/3D/Fractal warp.
+
+    Boosts newly disoccluded edges (OOB), parallax/zoom expansion (Jacobian stretch), and
+    high-displacement regions while cooling already-converged static areas so fine detail
+    stays sharp. Normalized to spatial mean 1.0. Returns None when strength <= 0.
+    """
+    s = max(0.0, min(1.0, float(strength or 0.0)))
+    if s <= 1e-4 or (grid is None and vis is None):
+        return None
+    import torch
+    import torch.nn.functional as F
+    with torch.no_grad():
+        fresh = None
+        if grid is not None:
+            g = grid[:1].detach().float()
+            if g.dim() == 4 and g.shape[-1] == 2:
+                gs = F.interpolate(g.permute(0, 3, 1, 2), size=(size, size), mode="bilinear", align_corners=True)[0]
+                dev = gs.device
+                lin = torch.linspace(-1.0, 1.0, size, device=dev)
+                yy, xx = torch.meshgrid(lin, lin, indexing="ij")
+                oob = ((gs[0].abs() > 0.995) | (gs[1].abs() > 0.995)).float()
+                flow = (0.5 * torch.hypot(gs[0] - xx, gs[1] - yy) / 0.08).clamp(0.0, 1.0)
+                step = 2.0 / float(max(1, size - 1))
+                dx = F.pad((gs[:, :, 1:] - gs[:, :, :-1]) / step, (0, 1, 0, 0), mode="replicate")
+                dy = F.pad((gs[:, 1:, :] - gs[:, :-1, :]) / step, (0, 0, 0, 1), mode="replicate")
+                det = (dx[0] * dy[1] - dx[1] * dy[0]).abs().clamp(0.15, 4.0)
+                stretch = ((1.0 / det) - 1.0).clamp(0.0, 1.0)
+                fresh = torch.maximum(oob, torch.maximum(0.75 * stretch, 0.65 * flow)).unsqueeze(0).unsqueeze(0)
+        if vis is not None:
+            v = (1.0 - vis.detach().float().clamp(0.0, 1.0))
+            if v.dim() == 2:
+                v = v.unsqueeze(0).unsqueeze(0)
+            elif v.dim() == 3:
+                v = v.unsqueeze(0)
+            v = F.interpolate(v[:, :1], size=(size, size), mode="bilinear", align_corners=False)
+            fresh = v if fresh is None else torch.maximum(fresh, v)
+        if fresh is None:
+            return None
+        fresh = F.avg_pool2d(F.pad(fresh, (2, 2, 2, 2), mode="replicate"), 5, stride=1)
+        lo = 1.0 - 0.50 * s
+        hi = 1.0 + 1.10 * s
+        wmap = lo + (hi - lo) * fresh.clamp(0.0, 1.0)
+        wmap = wmap / wmap.mean().clamp_min(1e-4)
+        return wmap.clamp(0.35, 2.5)
+
+
 def estimate_initial_turnover(animation_mode, params=None, view=None):
     """Analytic initial turnover estimate f0 before the first warp grid is available."""
     mode = str(animation_mode or "off")
