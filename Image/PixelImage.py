@@ -879,7 +879,12 @@ class PixelImage(DifferentiableImage):
 
     @torch.no_grad()
     def encode_starting_noise(self, rgb_01, random_pallet=False):
-        """Initialize the canvas from a [1, 3, h, w] sRGB starting-noise tensor in [0, 1]."""
+        """Initialize the canvas from a [1, 3, h, w] sRGB starting-noise tensor in [0, 1].
+
+        In auto_colour mode writes Oklab directly; in classic Limited Palette mode keeps
+        the limited palette intact (respecting random_initial_palette / target_palette /
+        lock_palette) and maps the noise directly onto self.value and self.tensor logits.
+        """
         if self.auto_colour:
             h, w = self.lab.shape[-2:]
             if rgb_01.shape[-2:] != (h, w):
@@ -891,7 +896,31 @@ class PixelImage(DifferentiableImage):
             self._project_state()
             self._fit_centres(self._flat_lab())
             return
-        self.encode_random(random_pallet=random_pallet)
-        from PIL import Image
-        arr = rgb_01[0].clamp(0.0, 1.0).permute(1, 2, 0).mul(255.0).round().byte().cpu().numpy()
-        self.encode_image(Image.fromarray(arr, mode='RGB'), smart_encode=True)
+
+        if random_pallet and not self.use_pallet_target:
+            self.pallet.uniform_(to=self.pallet_inertia)
+        h, w = self.value.shape[-2:]
+        if rgb_01.shape[-2:] != (h, w):
+            rgb_01 = F.interpolate(rgb_01, size=(h, w), mode='bilinear', align_corners=False)
+        pix = rgb_01[0].clamp(0.0, 1.0).to(device=self.value.device, dtype=torch.float32)  # [3, h, w]
+        lw = torch.tensor([0.299, 0.587, 0.114], device=pix.device, dtype=torch.float32).view(3, 1, 1)
+        val = (pix * lw).sum(dim=0).clamp(0.0, 1.0)  # [h, w]
+        self.value.copy_(val)
+
+        S = self.pallet_size
+        gamma = float(self.current_gamma) if float(self.current_gamma) > 0 else 1.0
+        pal_srgb = self.sort_pallet().clamp(0.0, 1.0).pow(gamma).to(dtype=torch.float32)  # [S, K, 3]
+        row = (val * (S - 1)).round().long().clamp(0, S - 1)  # [h, w]
+        pix_hwc = pix.permute(1, 2, 0)  # [h, w, 3]
+
+        # Chunk over rows so peak VRAM stays tiny even at 1080p x 64 palettes
+        chunk = 128
+        for y0 in range(0, h, chunk):
+            y1 = min(h, y0 + chunk)
+            cand = pal_srgb[row[y0:y1]]  # [r, w, K, 3]
+            d2 = (cand - pix_hwc[y0:y1].unsqueeze(2)).square().sum(dim=-1)  # [r, w, K]
+            # Tiny jitter breaks ties cleanly across identical columns (e.g. unrandomized greyscale palette)
+            d2 = d2 + 1e-4 * torch.rand_like(d2)
+            dmax = d2.amax(dim=-1, keepdim=True).clamp_min(1e-6)
+            logits = (1.0 - d2 / dmax).clamp(0.0, 1.0)  # [r, w, K]
+            self.tensor[:, y0:y1, :].copy_(logits.permute(2, 0, 1))
