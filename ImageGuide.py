@@ -166,14 +166,13 @@ class FastAdam(optim.Optimizer):
                     st[f"m{k}"] = g.new_zeros(g.shape[0], 1, h, w)
                     st[f"v{k}"] = g.new_zeros(g.shape[0], 1, h, w)
             elif mode == "fuzzy":
-                hl, wl = max(1, -(-H // 8)), max(1, -(-W // 8))
-                hm, wm = max(1, -(-H // 2)), max(1, -(-W // 2))
-                st["m_low"] = g.new_zeros(g.shape[0], 1, hl, wl)
-                st["v_low"] = g.new_zeros(g.shape[0], 1, hl, wl)
-                st["m_mid"] = g.new_zeros(g.shape[0], 1, hm, wm)
-                st["v_mid"] = g.new_zeros(g.shape[0], 1, hm, wm)
-                st["m_high"] = g.new_zeros(g.shape[0], 1, H, W)
-                st["v_high"] = g.new_zeros(g.shape[0], 1, H, W)
+                strides = [s for s in (16, 8, 4, 2, 1) if s == 1 or min(H, W) >= s * 2]
+                st["strides"] = strides
+                for k, s in enumerate(strides):
+                    hk, wk = (H, W) if s == 1 else (max(1, -(-H // s)), max(1, -(-W // s)))
+                    st[f"m{k}"] = g.new_zeros(g.shape[0], 1, hk, wk)
+                    st[f"v{k}"] = g.new_zeros(g.shape[0], 1, hk, wk)
+                    st[f"tk{k}"] = 0
             else:
                 st["exp_avg"] = torch.zeros_like(p)
                 st["v_block"] = g.new_zeros(g.shape[0], 1, -(-H // _BLOCK), -(-W // _BLOCK))
@@ -182,36 +181,52 @@ class FastAdam(optim.Optimizer):
         bc1, bc2 = 1 - b1 ** t, math.sqrt(1 - b2 ** t)
         eps, bounded = float(group["eps"]), bool(group.get("bounded"))
         if mode == "fuzzy":
-            # Fuzzy-parallel 3-band Laplacian optimizer: coarse, mid, and fine frequencies each keep
-            # independent Nesterov Adam moments and softly overlapping per-band step weights so mid & fine
-            # details settle in parallel with broad structure from step 1 instead of waiting for global LR decay.
-            bc1_n = 1.0 - float(b1) ** (t + 1)
-            g_low_ds = F.avg_pool2d(g, 8, ceil_mode=True)
-            g_low_up = F.interpolate(g_low_ds, size=(H, W), mode="bilinear", align_corners=False)
-            g_mid_ds = F.avg_pool2d(g - g_low_up, 2, ceil_mode=True)
-            g_mid_up = F.interpolate(g_mid_ds, size=(H, W), mode="bilinear", align_corners=False)
-            g_high = g - g_low_up - g_mid_up
-
-            def _nesterov_band(gb, mb, vb):
+            # Layered-music fuzzy-parallel Laplacian optimizer (up to 5 octaves: 1/16, 1/8, 1/4, 1/2, 1/1).
+            # Coarsest band enters first, then each finer octave fades in smoothly in staggered overlap,
+            # and all bands keep playing together indefinitely with independent Nesterov Adam moments.
+            strides = st["strides"]
+            nb = len(strides)
+            # Pooled low-pass pyramid from coarsest (0) to finest (nb-1)
+            lows = [g if s == 1 else F.avg_pool2d(g, s, ceil_mode=True) for s in strides]
+            # Smooth staggered entrance schedule across the nb octaves (coarsest -> finest)
+            # For 5 octaves: onset = [0, 6, 14, 24, 36], fade = [1, 10, 14, 18, 22], mix = [0.75, 0.80, 0.75, 0.55, 0.38]
+            onsets = (0, 6, 14, 24, 36)[-nb:]
+            fades = (1, 10, 14, 18, 22)[-nb:]
+            mixes = (0.75, 0.80, 0.75, 0.55, 0.38)[-nb:]
+            total = None
+            for k in range(nb):
+                t0_k = onsets[k] - onsets[0]
+                if t <= t0_k and k > 0:
+                    continue
+                if k == 0:
+                    enter = 1.0
+                    wk = mixes[0] + 0.60 * math.exp(-t / 18.0)
+                else:
+                    prog = max(0.0, min(1.0, (t - t0_k) / float(fades[k])))
+                    enter = 0.5 * (1.0 - math.cos(math.pi * prog))
+                    wk = mixes[k] * enter
+                if wk <= 1e-6:
+                    continue
+                if k == 0:
+                    gb = lows[0]
+                else:
+                    prev_up = F.interpolate(lows[k - 1], size=lows[k].shape[-2:], mode="bilinear", align_corners=False)
+                    gb = lows[k] - prev_up
+                tk = st[f"tk{k}"] + 1
+                st[f"tk{k}"] = tk
+                bc1_k = 1.0 - float(b1) ** (tk + 1)
+                bc2_k = math.sqrt(1.0 - float(b2) ** tk)
+                mb, vb = st[f"m{k}"], st[f"v{k}"]
                 mb.lerp_(gb, 1.0 - float(b1))
                 vb.mul_(float(b2)).addcmul_(gb, gb, value=1.0 - float(b2))
                 pred = torch.lerp(mb, gb, 1.0 - float(b1))
-                u = (pred / bc1_n) / (vb.sqrt() / bc2 + eps)
-                return u.clamp(-1.0, 1.0) if bounded else u
-
-            u_low = F.interpolate(_nesterov_band(g_low_ds, st["m_low"], st["v_low"]),
-                                  size=(H, W), mode="bilinear", align_corners=False)
-            u_mid = F.interpolate(_nesterov_band(g_mid_ds, st["m_mid"], st["v_mid"]),
-                                  size=(H, W), mode="bilinear", align_corners=False)
-            u_high = _nesterov_band(g_high, st["m_high"], st["v_high"])
-
-            s_low = 1.0 - math.exp(-t / 18.0)
-            s_mid = 1.0 - math.exp(-t / 35.0)
-            s_high = 1.0 - math.exp(-t / 60.0)
-            w_low = 0.55 + 0.80 * (1.0 - s_low)
-            w_mid = 0.70 + 0.45 * (4.0 * s_mid * (1.0 - s_mid))
-            w_high = 0.35 + 0.25 * (4.0 * s_high * (1.0 - s_high))
-            step = (w_low * u_low + w_mid * u_mid + w_high * u_high).mul_(1.0 / 2.2).view_as(p)
+                u = (pred / bc1_k) / (vb.sqrt() / bc2_k + eps)
+                if bounded:
+                    u = u.clamp(-1.0, 1.0)
+                if strides[k] > 1:
+                    u = F.interpolate(u, size=(H, W), mode="bilinear", align_corners=False)
+                total = u.mul(wk) if total is None else total.add_(u, alpha=wk)
+            step = total.mul_(1.0 / 2.2).view_as(p)
             if getattr(p, "_pytti_value", False):
                 padded = F.pad(p[None, None], (1, 1, 1, 1), "replicate")[0, 0]
                 left, right = padded[1:-1, :-2], padded[1:-1, 2:]
