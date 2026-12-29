@@ -171,14 +171,17 @@ class SNRMultiscaleState:
 
 
 @torch.no_grad()
-def multiscale_gradient_snr(grad, state, adaptive=0.0):
-    """SNR-gated Sobolev-Nesterov multiscale gradient (self-tuning spectral continuation).
+def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band_lrs=None):
+    """Wiener-Sobolev-Nesterov multiscale gradient (`snr` v2).
 
-    Uses multiscale's exact 4x-stride pyramid (1/1, 1/4, 1/16, 1/64, 0.75**k, 4**k, _merge_scales),
-    measuring each band's spatial + temporal directional coherence (SNR). Finer bands start quiet
-    when their gradients are incoherent noise (step 0 on random noise) and automatically open to
-    100% full multiscale strength as soon as coherent structure emerges (fast on init images, ~6-12
-    steps on noise, instant on structured 3D motion frames).
+    Combines:
+      1. Exact 4x-stride Sobolev pyramid (1/1, 1/4, 1/16, 1/64, 0.75**k, 4**k, _merge_scales).
+      2. Adaptive ~5% coarse-to-fine spectral warmup WITH per-band LR (`band_lrs`), automatically
+         accelerated when spatial coherence is already high (init_image / 3D motion).
+      3. Per-band pixel-wise Wiener / sign-agreement filtering against a fast 2-3 step EMA `m_k`:
+         boosts consistent true edges/details and damps oscillating stochastic cutout noise BEFORE
+         `_merge_scales` and PixelImage's discrete palette backward.
+      4. Gentle late-horizon coarse ease so 1/4 & 1/1 carve razor-sharp micro-detail without drift.
     """
     g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
     rms = g.square().mean().sqrt()
@@ -197,52 +200,83 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0):
         state.shape = shp
         state.m = [torch.zeros_like(lvl) for lvl in levels]
         state.v = [0.0] * n
-        state.open = [1.0 if k == n - 1 else 0.25 for k in range(n)]
+        state.open = [1.0 if k == n - 1 else 0.15 for k in range(n)]
         state.snr = [1.0 if k == n - 1 else 0.0 for k in range(n)]
 
     state.step += 1
-    beta = 0.65
-    bc = 1.0 - (beta ** state.step)
-    alpha_t = min(1.0, float(state.step - 1) / 3.0)
+    st = max(0, int(step))
+    H = max(16.0, float(horizon or 120))
+    # Crisp 4-5 step sequential coarse->fine cascade (matching the 5% fuzzy @ 0% overlap sweet spot)
+    warm_span = 4.0
+    warm_fade = 2.0
 
-    # Measure per-band coherence (coarse -> fine) and monotonically open bands as SNR rises
+    # Fast band-specific EMAs: coarse = responsive (0.35), fine = slightly steadier (0.60) to kill cutout jitter
+    betas = [0.60, 0.52, 0.44, 0.35]
+    filtered = [None] * n
+
     for k in range(n - 1, -1, -1):
+        idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
         field = levels[k]
-        f_rms = field.square().mean().sqrt().clamp_min(1e-20)
-        u = field / f_rms
-        # Spatial coherence (high on structured edges/init images, ~0.11 on pure white noise)
-        loc = F.avg_pool2d(F.pad(u, (1, 1, 1, 1), mode='replicate'), 3, stride=1)
-        sp_coh = float(loc.square().mean().item())
-        # Temporal directional coherence ||E[u]||^2 / E[||u||^2]
-        state.m[k].mul_(beta).add_(u, alpha=1.0 - beta)
-        state.v[k] = beta * state.v[k] + (1.0 - beta) * float(u.square().mean().item())
-        tmp_coh = float((state.m[k] / bc).square().mean().item()) / max(1e-12, state.v[k] / bc)
-        coh = max(0.0, min(1.0, (1.0 - alpha_t) * sp_coh + alpha_t * tmp_coh))
-        state.snr[k] = coh
+        b = betas[min(k, len(betas) - 1)]
+        bc = 1.0 - (b ** state.step)
+
+        # Update fast per-band RGB EMA
+        m_prev = state.m[k]
+        if state.step == 1:
+            m_prev.copy_(field)
+            clean = field
+            # Measure spatial coherence on step 1 (high on init_image / structured canvas, ~0.11 on noise)
+            f_rms = field.square().mean().sqrt().clamp_min(1e-20)
+            u = field / f_rms
+            loc = F.avg_pool2d(F.pad(u, (1, 1, 1, 1), mode='replicate'), 3, stride=1)
+            sp_coh = float(loc.square().mean().item())
+            state.snr[k] = max(0.0, min(1.0, sp_coh))
+        else:
+            m_hat = m_prev / (1.0 - (b ** (state.step - 1)))
+            # Pixel-wise directional agreement between current cutout grad and fast EMA in [-1, 1]
+            dot = (field * m_hat).sum(dim=1, keepdim=True)
+            denom = (field.square().sum(dim=1, keepdim=True) * m_hat.square().sum(dim=1, keepdim=True)).sqrt().clamp_min(1e-24)
+            agree = (dot / denom).clamp(-1.0, 1.0)
+            state.snr[k] = max(0.0, min(1.0, float((0.5 * (agree + 1.0)).mean().item())))
+            # Update EMA
+            m_prev.mul_(b).add_(field, alpha=1.0 - b)
+            m_new = m_prev / bc
+            # Wiener-Nesterov blend:
+            #   agree > 0 (true signal): crisp Nesterov lookahead + slight boost
+            #   agree < 0 (oscillating cutout noise): shrink cleanly toward EMA m_new
+            w_cur = (0.35 + 0.55 * (0.5 * (agree + 1.0)))  # 0.35 when opposing -> 0.90 when agreeing
+            clean = torch.lerp(m_new, field, w_cur) * (1.0 + 0.15 * agree.clamp_min(0.0))
+
+        filtered[k] = clean
+
+        # Monotonic spectral warmup gate: crisp 0.15-floor sequential wave, accelerated on structured init_image
         if k == n - 1:
             state.open[k] = 1.0
         else:
-            # Smoothly open once coherence rises above the noise floor; also allow gentle progress floor
-            raw = max(0.0, min(1.0, (coh - 0.16) / 0.26))
-            s_open = 0.25 + 0.75 * (raw * raw * (3.0 - 2.0 * raw))
-            # Soft cascade from parent band + gentle minimum progression so it can never stall
-            parent = state.open[k + 1]
-            min_prog = min(1.0, 0.25 + 0.75 * max(0.0, (state.step - (n - 1 - k) * 3) / 10.0))
-            target_open = max(min(parent, s_open), min_prog * 0.85)
-            state.open[k] = max(state.open[k], min(1.0, target_open))
+            t0 = warm_span * (idx / float(n))
+            prog = max(0.0, min(1.0, (float(st) - t0) / warm_fade))
+            wave = 0.15 + 0.85 * 0.5 * (1.0 - math.cos(math.pi * prog))
+            snr_boost = 0.15 + 0.85 * max(0.0, min(1.0, (state.snr[k] - 0.38) / 0.28)) if state.step <= 2 else 0.0
+            state.open[k] = max(state.open[k], min(1.0, max(wave, snr_boost)))
 
     adaptive = max(0.0, min(1.0, float(adaptive)))
+    # Gentle late-horizon pocket ease on coarsest bands (1/64, 1/16) after 55% of horizon
+    late = max(0.0, min(1.0, (float(st) / H - 0.55) / 0.45))
+
     acc = None
     for k in range(n - 1, -1, -1):
+        idx = (n - 1) - k
         if acc is not None:
             acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
-        field = levels[k]
+        field = filtered[k]
         gate = state.open[k]
+        bm = float(band_lrs[idx]) if (band_lrs is not None and idx < len(band_lrs)) else 1.0
         if k == 0:
-            contrib = field * gate
+            contrib = field * (gate * bm)
         else:
+            pocket = 1.0 - (0.28 * (k / float(max(1, n - 1)))) * late if k >= 2 else 1.0
             gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(4 ** k))
-            contrib = field * (gain * (0.75 ** k) * gate)
+            contrib = field * (gain * (0.75 ** k) * gate * bm * pocket)
         acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
     if acc is None:
         return grad
