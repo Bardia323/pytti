@@ -188,8 +188,9 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
     ms = _multiscale_gradient_raw(grad, max(0.0, min(1.0, float(adaptive))))
     st = max(0, int(step))
     H = max(8.0, float(horizon or 120))
-    # Give low & mid frequencies proper time (~22% of horizon: ~9 steps on 40-step run, ~32 on 200-step run)
-    warm_span = max(6.0, min(32.0, 0.22 * H))
+    # Compact ~12% sweep (~5 steps on 40-step run, ~18 on 200-step run): gives low frequencies
+    # extra attention without eating high-LR budget needed for crisp fine detail.
+    warm_span = max(3.5, min(18.0, 0.12 * H))
     u = float(st) / warm_span
     if u >= 1.0:
         return ms
@@ -205,21 +206,27 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
         state._r_key = cache_key
     r = state._r_grid
 
-    # Optimal scale-weighted convex log-frequency curve: fc(u) = f_min * (f_max / f_min)^(u^p), p = 1.85
-    # Lingers deliberately on large low-frequency areas (d(ln fc)/du = 0 at u=0), then smoothly accelerates
-    # through mid and high frequencies (which need smaller pixel displacements) into exact multiscale.
+    # Scale-weighted convex log-frequency sweep (p = 1.50): lingers on broad global areas early,
+    # then opens briskly into mid & fine frequencies.
     u_c = max(0.0, min(1.0, u))
-    u_curve = u_c ** 1.85
-    fc = 0.012 * ((0.50 / 0.012) ** u_curve)
-    # Continuous 2nd-order Butterworth rolloff (zero ringing), smoothly blending to 1.0 over the final 15%
+    fc = 0.014 * ((0.50 / 0.014) ** (u_c ** 1.50))
     filt = 1.0 / (1.0 + (r / fc).pow(4))
-    if u_c > 0.85:
-        t_end = (u_c - 0.85) / 0.15
-        t_smooth = 0.5 * (1.0 - math.cos(math.pi * t_end))
-        filt = filt * (1.0 - t_smooth) + t_smooth
-
     spec = torch.fft.rfft2(g, norm="ortho")
-    out = torch.fft.irfft2(spec * filt, s=(h, w), norm="ortho")
+    g_lo = torch.fft.irfft2(spec * filt, s=(h, w), norm="ortho")
+    g_lo.mul_(rms / g_lo.square().mean().sqrt().clamp_min(1e-20))
+
+    # Spatially asymmetric focus-guided opening: high-salience focal areas unlock crisp multiscale
+    # detail slightly ahead of broad background regions (breaks uniform/symmetric scale feel).
+    energy = g.square().sum(dim=1, keepdim=True).sqrt()
+    k_sm = max(7, min(21, (min(h, w) // 24) | 1))
+    pad = k_sm // 2
+    sal = F.avg_pool2d(F.pad(energy, (pad, pad, pad, pad), mode="replicate"), k_sm, stride=1)
+    sal_ref = sal.mean().clamp_min(1e-20) * 1.6
+    sal_norm = (sal / sal_ref).clamp(0.0, 1.0)
+
+    t_end = 0.5 * (1.0 - math.cos(math.pi * max(0.0, min(1.0, (u_c - 0.75) / 0.25)))) if u_c > 0.75 else 0.0
+    local_mix = (t_end + (1.0 - t_end) * (0.45 * u_c * sal_norm)).clamp(0.0, 1.0)
+    out = torch.lerp(g_lo, g, local_mix)
     out.mul_(rms / out.square().mean().sqrt().clamp_min(1e-20))
     return out.to(grad.dtype)
 
