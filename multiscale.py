@@ -188,7 +188,8 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
     ms = _multiscale_gradient_raw(grad, max(0.0, min(1.0, float(adaptive))))
     st = max(0, int(step))
     H = max(8.0, float(horizon or 120))
-    warm_span = max(3.0, min(16.0, 0.08 * H))
+    # Give low & mid frequencies proper time (~22% of horizon: ~9 steps on 40-step run, ~32 on 200-step run)
+    warm_span = max(6.0, min(32.0, 0.22 * H))
     u = float(st) / warm_span
     if u >= 1.0:
         return ms
@@ -204,15 +205,18 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
         state._r_key = cache_key
     r = state._r_grid
 
-    # Smooth log-frequency sweep from global massing (0.012) -> Nyquist (0.50), with cosine ease
-    u_smooth = 0.5 * (1.0 - math.cos(math.pi * max(0.0, min(1.0, u))))
-    fc = 0.012 * ((0.50 / 0.012) ** u_smooth)
-    # Continuous 2nd-order Butterworth rolloff (zero ringing), smoothly blending to 1.0 as u -> 1
+    # Optimal scale-weighted convex log-frequency curve: fc(u) = f_min * (f_max / f_min)^(u^p), p = 1.85
+    # Lingers deliberately on large low-frequency areas (d(ln fc)/du = 0 at u=0), then smoothly accelerates
+    # through mid and high frequencies (which need smaller pixel displacements) into exact multiscale.
+    u_c = max(0.0, min(1.0, u))
+    u_curve = u_c ** 1.85
+    fc = 0.012 * ((0.50 / 0.012) ** u_curve)
+    # Continuous 2nd-order Butterworth rolloff (zero ringing), smoothly blending to 1.0 over the final 15%
     filt = 1.0 / (1.0 + (r / fc).pow(4))
-    # Ensure DC passes cleanly and the final 15% of the sweep blends seamlessly to exact 1.0
-    if u_smooth > 0.85:
-        t_end = (u_smooth - 0.85) / 0.15
-        filt = filt * (1.0 - t_end) + t_end
+    if u_c > 0.85:
+        t_end = (u_c - 0.85) / 0.15
+        t_smooth = 0.5 * (1.0 - math.cos(math.pi * t_end))
+        filt = filt * (1.0 - t_smooth) + t_smooth
 
     spec = torch.fft.rfft2(g, norm="ortho")
     out = torch.fft.irfft2(spec * filt, s=(h, w), norm="ortho")
