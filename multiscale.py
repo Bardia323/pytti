@@ -144,9 +144,17 @@ def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=
         if enter <= 1e-6:
             continue
         bm = float(band_lrs[idx]) if (band_lrs is not None and idx < len(band_lrs)) else 1.0
+        # Balance 2x-stride octaves so coarse bands never drown out 1/1 fine detail (0.58**k),
+        # and gently ease coarse octaves into the pocket during late refinement so 1/1 & 1/2 stay razor-sharp.
+        base_w = 0.58 ** k
+        if k > 0:
+            H = max(16.0, float(horizon or 120))
+            late = max(0.0, min(1.0, (float(st) / H - 0.35) / 0.65))
+            pocket = 1.0 - (0.35 * (k / float(max(1, n - 1)))) * late
+            base_w *= pocket
         field = levels[k]
         gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(2 ** k))
-        contrib = field * (gain * (0.82 ** k) * enter * bm)
+        contrib = field * (gain * base_w * enter * bm)
         acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
     if acc is None:
         return grad
