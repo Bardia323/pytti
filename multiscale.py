@@ -199,17 +199,17 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
         state.reset()
         state.shape = shp
         state.m = [torch.zeros_like(lvl) for lvl in levels]
-        state.v = [0.0] * n
-        state.open = [1.0 if k == n - 1 else 0.15 for k in range(n)]
+        state.v = [0] * n          # per-band active step count (EMA starts only when band enters!)
+        state.open = [1.0 if k == n - 1 else 0.0 for k in range(n)]
         state.snr = [1.0 if k == n - 1 else 0.0 for k in range(n)]
 
     state.step += 1
     st = max(0, int(step))
     H = max(16.0, float(horizon or 120))
-    # Strict sequential coarse->fine cascade over the opening ~5% window (1/64 -> 1/16 -> 1/4 -> 1/1):
-    # never pops all bands open at once; lets global light/dark massing lock in before fine bands enter.
-    warm_span = max(6.0, min(14.0, 0.05 * H))
-    warm_fade = max(2.0, 0.30 * warm_span)
+    # True 0.0-floor sequential cascade over the opening ~6% window (1/64 alone -> +1/16 -> +1/4 -> +1/1):
+    # each band stays at 0.0 until its turn so coarse genuinely rearranges global brightness/layout first!
+    warm_span = max(8.0, min(16.0, 0.06 * H))
+    warm_fade = max(2.0, 0.28 * warm_span)
 
     # Fast band-specific EMAs: coarse = responsive (0.35), fine = slightly steadier (0.60) to kill cutout jitter
     betas = [0.60, 0.52, 0.44, 0.35]
@@ -217,50 +217,42 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
 
     for k in range(n - 1, -1, -1):
         idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
+        if k == n - 1:
+            gate = 1.0
+        else:
+            t0 = warm_span * (idx / float(n))
+            prog = max(0.0, min(1.0, (float(st) - t0) / warm_fade))
+            gate = 0.5 * (1.0 - math.cos(math.pi * prog))
+        state.open[k] = max(state.open[k], min(1.0, gate))
+        if state.open[k] <= 1e-4:
+            continue
+
         field = levels[k]
         b = betas[min(k, len(betas) - 1)]
-        bc = 1.0 - (b ** state.step)
+        state.v[k] += 1
+        tk = state.v[k]
+        bc = 1.0 - (b ** tk)
 
-        # Update fast per-band RGB EMA
+        # Start each band's Wiener EMA cleanly on the step it actually enters
         m_prev = state.m[k]
-        if state.step == 1:
+        if tk == 1:
             m_prev.copy_(field)
             clean = field
-            # Measure spatial coherence on step 1 (high on init_image / structured canvas, ~0.11 on noise)
-            f_rms = field.square().mean().sqrt().clamp_min(1e-20)
-            u = field / f_rms
-            loc = F.avg_pool2d(F.pad(u, (1, 1, 1, 1), mode='replicate'), 3, stride=1)
-            sp_coh = float(loc.square().mean().item())
-            state.snr[k] = max(0.0, min(1.0, sp_coh))
+            state.snr[k] = 0.5
         else:
-            m_hat = m_prev / (1.0 - (b ** (state.step - 1)))
-            # Pixel-wise directional agreement between current cutout grad and fast EMA in [-1, 1]
+            m_hat = m_prev / (1.0 - (b ** (tk - 1)))
             dot = (field * m_hat).sum(dim=1, keepdim=True)
             denom = (field.square().sum(dim=1, keepdim=True) * m_hat.square().sum(dim=1, keepdim=True)).sqrt().clamp_min(1e-24)
             agree = (dot / denom).clamp(-1.0, 1.0)
             state.snr[k] = max(0.0, min(1.0, float((0.5 * (agree + 1.0)).mean().item())))
-            # Update EMA
             m_prev.mul_(b).add_(field, alpha=1.0 - b)
             m_new = m_prev / bc
-            # Wiener-Nesterov blend:
-            #   agree > 0 (true signal): crisp Nesterov lookahead + slight boost
-            #   agree < 0 (oscillating cutout noise): shrink cleanly toward EMA m_new
-            w_cur = (0.35 + 0.55 * (0.5 * (agree + 1.0)))  # 0.35 when opposing -> 0.90 when agreeing
+            w_cur = 0.35 + 0.55 * (0.5 * (agree + 1.0))
             clean = torch.lerp(m_new, field, w_cur) * (1.0 + 0.15 * agree.clamp_min(0.0))
 
         filtered[k] = clean
 
-        # Strict sequential coarse->fine cascade (0.15 floor so coarse leads 6.7x, then each band enters in order)
-        if k == n - 1:
-            state.open[k] = 1.0
-        else:
-            t0 = warm_span * (idx / float(n))
-            prog = max(0.0, min(1.0, (float(st) - t0) / warm_fade))
-            wave = 0.15 + 0.85 * 0.5 * (1.0 - math.cos(math.pi * prog))
-            state.open[k] = max(state.open[k], min(1.0, wave))
-
     adaptive = max(0.0, min(1.0, float(adaptive)))
-    # Gentle late-horizon pocket ease on coarsest bands (1/64, 1/16) after 55% of horizon
     late = max(0.0, min(1.0, (float(st) / H - 0.55) / 0.45))
 
     acc = None
@@ -268,8 +260,10 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
         idx = (n - 1) - k
         if acc is not None:
             acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
-        field = filtered[k]
         gate = state.open[k]
+        if gate <= 1e-4 or filtered[k] is None:
+            continue
+        field = filtered[k]
         bm = float(band_lrs[idx]) if (band_lrs is not None and idx < len(band_lrs)) else 1.0
         if k == 0:
             contrib = field * (gate * bm)
