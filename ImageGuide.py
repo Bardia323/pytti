@@ -79,7 +79,7 @@ class FastAdam(optim.Optimizer):
         for group in self.param_groups:
             b1, b2 = group["betas"]
             precond_mode = group.get("precond", "none")
-            multiscale = precond_mode in ("multiscale", "fuzzy")
+            multiscale = precond_mode in ("multiscale", "fuzzy", "fuzzy+ms")
             sanitize = bool(group.get("sanitize", False))
             bounded = bool(group.get("bounded", False))
             lr_val = float(group["lr"])
