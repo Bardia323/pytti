@@ -206,9 +206,10 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
     state.step += 1
     st = max(0, int(step))
     H = max(16.0, float(horizon or 120))
-    # Crisp 4-5 step sequential coarse->fine cascade (matching the 5% fuzzy @ 0% overlap sweet spot)
-    warm_span = 4.0
-    warm_fade = 2.0
+    # Strict sequential coarse->fine cascade over the opening ~5% window (1/64 -> 1/16 -> 1/4 -> 1/1):
+    # never pops all bands open at once; lets global light/dark massing lock in before fine bands enter.
+    warm_span = max(6.0, min(14.0, 0.05 * H))
+    warm_fade = max(2.0, 0.30 * warm_span)
 
     # Fast band-specific EMAs: coarse = responsive (0.35), fine = slightly steadier (0.60) to kill cutout jitter
     betas = [0.60, 0.52, 0.44, 0.35]
@@ -249,15 +250,14 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
 
         filtered[k] = clean
 
-        # Monotonic spectral warmup gate: crisp 0.15-floor sequential wave, accelerated on structured init_image
+        # Strict sequential coarse->fine cascade (0.15 floor so coarse leads 6.7x, then each band enters in order)
         if k == n - 1:
             state.open[k] = 1.0
         else:
             t0 = warm_span * (idx / float(n))
             prog = max(0.0, min(1.0, (float(st) - t0) / warm_fade))
             wave = 0.15 + 0.85 * 0.5 * (1.0 - math.cos(math.pi * prog))
-            snr_boost = 0.15 + 0.85 * max(0.0, min(1.0, (state.snr[k] - 0.38) / 0.28)) if state.step <= 2 else 0.0
-            state.open[k] = max(state.open[k], min(1.0, max(wave, snr_boost)))
+            state.open[k] = max(state.open[k], min(1.0, wave))
 
     adaptive = max(0.0, min(1.0, float(adaptive)))
     # Gentle late-horizon pocket ease on coarsest bands (1/64, 1/16) after 55% of horizon
