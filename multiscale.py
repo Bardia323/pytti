@@ -172,22 +172,29 @@ class SNRMultiscaleState:
 
 
 @torch.no_grad()
-def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band_lrs=None, scale_balance=0.0):
+def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band_lrs=None, scale_balance=0.0, scale_sweep=0.0):
     """Continuous Spectral-Sweep Sobolev Multiscale (`snr`).
 
     Eliminates discrete frequency bands completely:
       1. Computes exact `multiscale_gradient(grad, adaptive, decay)` with Sobolev slope
-         `decay = 0.75 + 0.35 * scale_balance` (`-1` = 0.40 fine/intricate, `0` = 0.75 balanced,
-         `+1` = 1.10 broad/monumental) while keeping 1/1 crisp at 1.0 through `_merge_scales`.
+         `decay = 0.75 + 0.35 * eff_sb`, where `eff_sb = clamp(scale_balance + scale_sweep * cos(pi * st / H), -1, 1)`:
+         lets you stay fixed at any scale balance (`-1` fine .. `+1` broad) OR sweep smoothly from
+         monumental broad forms early -> balanced mid-scales -> intricate fine detail late in one image.
       2. Over the opening ~12% of `horizon`, sweeps a C-infinity continuous Butterworth low-pass
          filter smoothly in log-frequency space with spatially asymmetric focus-guided opening.
       3. Once `u >= 1.0`, runs 100% unmodified Sobolev `multiscale` with zero FFT overhead.
     """
-    sb = max(-1.0, min(1.0, float(scale_balance or 0.0)))
-    decay = 0.75 + 0.35 * sb
-    ms = _multiscale_gradient_raw(grad, max(0.0, min(1.0, float(adaptive))), decay=decay)
     st = max(0, int(step))
     H = max(8.0, float(horizon or 120))
+    sb = max(-1.0, min(1.0, float(scale_balance or 0.0)))
+    sw = max(0.0, min(1.0, float(scale_sweep or 0.0)))
+    if sw > 1e-4:
+        p_h = max(0.0, min(1.0, float(st) / H))
+        eff_sb = max(-1.0, min(1.0, sb + sw * math.cos(math.pi * p_h)))
+    else:
+        eff_sb = sb
+    decay = 0.75 + 0.35 * eff_sb
+    ms = _multiscale_gradient_raw(grad, max(0.0, min(1.0, float(adaptive))), decay=decay)
     # Compact ~12% sweep (~5 steps on 40-step run, ~18 on 200-step run): gives low frequencies
     # extra attention without eating high-LR budget needed for crisp fine detail.
     warm_span = max(3.5, min(18.0, 0.12 * H))
