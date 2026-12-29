@@ -155,6 +155,101 @@ def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=
     return acc.to(grad.dtype)
 
 
+class SNRMultiscaleState:
+    """Tracks per-band directional SNR (spatial + temporal coherence) for SNR-gated Sobolev multiscale."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.step = 0
+        self.shape = None
+        self.m = []      # per-band fast gradient direction EMAs
+        self.v = []      # per-band mean-squared energy EMAs
+        self.open = []   # per-band monotonic openness gates in [floor, 1.0]
+        self.snr = []    # last measured per-band coherence in [0, 1]
+
+
+@torch.no_grad()
+def multiscale_gradient_snr(grad, state, adaptive=0.0):
+    """SNR-gated Sobolev-Nesterov multiscale gradient (self-tuning spectral continuation).
+
+    Uses multiscale's exact 4x-stride pyramid (1/1, 1/4, 1/16, 1/64, 0.75**k, 4**k, _merge_scales),
+    measuring each band's spatial + temporal directional coherence (SNR). Finer bands start quiet
+    when their gradients are incoherent noise (step 0 on random noise) and automatically open to
+    100% full multiscale strength as soon as coherent structure emerges (fast on init images, ~6-12
+    steps on noise, instant on structured 3D motion frames).
+    """
+    g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
+    rms = g.square().mean().sqrt()
+    levels = [g]
+    for _ in range(3):
+        if min(levels[-1].shape[-2:]) < 16:
+            break
+        levels.append(F.avg_pool2d(levels[-1], 4, 4, ceil_mode=True))
+    n = len(levels)
+    if n == 1:
+        return grad
+
+    shp = tuple(g.shape)
+    if state.shape != shp or len(state.m) != n:
+        state.reset()
+        state.shape = shp
+        state.m = [torch.zeros_like(lvl) for lvl in levels]
+        state.v = [0.0] * n
+        state.open = [1.0 if k == n - 1 else 0.25 for k in range(n)]
+        state.snr = [1.0 if k == n - 1 else 0.0 for k in range(n)]
+
+    state.step += 1
+    beta = 0.65
+    bc = 1.0 - (beta ** state.step)
+    alpha_t = min(1.0, float(state.step - 1) / 3.0)
+
+    # Measure per-band coherence (coarse -> fine) and monotonically open bands as SNR rises
+    for k in range(n - 1, -1, -1):
+        field = levels[k]
+        f_rms = field.square().mean().sqrt().clamp_min(1e-20)
+        u = field / f_rms
+        # Spatial coherence (high on structured edges/init images, ~0.11 on pure white noise)
+        loc = F.avg_pool2d(F.pad(u, (1, 1, 1, 1), mode='replicate'), 3, stride=1)
+        sp_coh = float(loc.square().mean().item())
+        # Temporal directional coherence ||E[u]||^2 / E[||u||^2]
+        state.m[k].mul_(beta).add_(u, alpha=1.0 - beta)
+        state.v[k] = beta * state.v[k] + (1.0 - beta) * float(u.square().mean().item())
+        tmp_coh = float((state.m[k] / bc).square().mean().item()) / max(1e-12, state.v[k] / bc)
+        coh = max(0.0, min(1.0, (1.0 - alpha_t) * sp_coh + alpha_t * tmp_coh))
+        state.snr[k] = coh
+        if k == n - 1:
+            state.open[k] = 1.0
+        else:
+            # Smoothly open once coherence rises above the noise floor; also allow gentle progress floor
+            raw = max(0.0, min(1.0, (coh - 0.16) / 0.26))
+            s_open = 0.25 + 0.75 * (raw * raw * (3.0 - 2.0 * raw))
+            # Soft cascade from parent band + gentle minimum progression so it can never stall
+            parent = state.open[k + 1]
+            min_prog = min(1.0, 0.25 + 0.75 * max(0.0, (state.step - (n - 1 - k) * 3) / 10.0))
+            target_open = max(min(parent, s_open), min_prog * 0.85)
+            state.open[k] = max(state.open[k], min(1.0, target_open))
+
+    adaptive = max(0.0, min(1.0, float(adaptive)))
+    acc = None
+    for k in range(n - 1, -1, -1):
+        if acc is not None:
+            acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
+        field = levels[k]
+        gate = state.open[k]
+        if k == 0:
+            contrib = field * gate
+        else:
+            gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(4 ** k))
+            contrib = field * (gain * (0.75 ** k) * gate)
+        acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
+    if acc is None:
+        return grad
+    acc.mul_(rms / acc.square().mean().sqrt().clamp_min(1e-20))
+    return acc.to(grad.dtype)
+
+
 def nesterov_update(p, g, m, v, lr, bc1, bc2_sqrt, beta1, beta2, eps, bounded, value_plane=False):
     """Nesterov first-moment prediction, corrected for the extra lookahead."""
     m.lerp_(g, 1 - beta1)
