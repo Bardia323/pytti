@@ -94,22 +94,21 @@ def fuzzy_num_bands(h, w):
 def fuzzy_band_schedule(idx, n, step, horizon, overlap=0.5):
     """Return (t0, enter) for band `idx` (0 = coarsest .. n-1 = finest).
 
-    overlap in [0, 1]:
-      - 1.0 (100%): all bands run together from step 0 (identical to multiscale).
-      - 0.5 (50%, default): layered-music staggered overlap (span = 0.35 * H).
-      - 0.0 (0%): sequential coarse -> fine entrances with minimal temporal overlap.
+    Uses a compact entrance window (capped at ~12 steps at 50% overlap, ~24 steps at 0%)
+    and a 0.15 presence floor so coarse bands lead early without burning in 1/64 blocks or
+    starving 1/1 fine detail during the high-LR opening steps.
     """
     ov = max(0.0, min(1.0, float(overlap)))
     if idx == 0 or ov >= 0.999 or n <= 1:
         return 0.0, 1.0
     stagger = 1.0 - ov
     H = max(16.0, float(horizon or 120))
-    span = max(4.0, (0.70 * stagger) * H)
-    frac = 0.45 + 0.40 * stagger
-    fade = max(2.0, span * (0.20 + 0.30 * ov))
-    t0 = span * (idx / float(n)) * frac
+    span = max(3.0, min(28.0, 0.20 * H) * stagger)
+    fade = max(2.0, span * (0.30 + 0.25 * ov))
+    t0 = span * (idx / float(n))
     prog = max(0.0, min(1.0, (float(step) - t0) / fade))
-    enter = 0.5 * (1.0 - math.cos(math.pi * prog))
+    floor = 0.15 + 0.35 * ov
+    enter = floor + (1.0 - floor) * 0.5 * (1.0 - math.cos(math.pi * prog))
     return t0, enter
 
 
