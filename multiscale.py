@@ -172,76 +172,52 @@ class SNRMultiscaleState:
 
 @torch.no_grad()
 def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band_lrs=None):
-    """Auto-scaled Sequential Cascade -> Exact Multiscale optimizer (`snr`).
+    """Continuous Spectral-Sweep Sobolev Multiscale (`snr`).
 
-    1. True 0.0-floor sequential cascade (`1/64` alone -> `+1/16` -> `+1/4` -> `+1/1`) auto-scaled
-       proportionally to `horizon` (e.g. ~4 steps on a 40-step run, ~12 steps on a 200-step run)
-       so global light/dark massing rearranges cleanly first regardless of step budget.
-    2. Once all 4 bands are open, runs exact full-bandwidth `multiscale` (raw crisp 1/1 fine detail,
-       0.75**k, 4**k, `_merge_scales` — zero EMA smoothing on 1/1) with full per-band / adaptive LR
-       compatibility.
+    Eliminates discrete frequency bands completely:
+      1. Computes exact `multiscale_gradient(grad, adaptive)` so all spatial scales have
+         multiscale's exact Sobolev balance and `_merge_scales` agreement.
+      2. Over the opening ~8% of `horizon` (auto-scaled to 40 steps, 200 steps, auto_budget,
+         etc.), sweeps a C-infinity continuous Butterworth low-pass filter `1 / (1 + (r / fc(u))^4)`
+         smoothly in log-frequency space from global massing (`fc = 0.012`) up to Nyquist (`0.50`),
+         preserving RMS energy so coarse composition rearranges smoothly first while finer
+         frequencies glide in continuously without any discrete band jumps.
+      3. Once `u >= 1.0`, runs 100% unmodified `multiscale_gradient` with zero FFT overhead
+         and zero detail loss.
     """
-    g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
-    rms = g.square().mean().sqrt()
-    levels = [g]
-    for _ in range(3):
-        if min(levels[-1].shape[-2:]) < 16:
-            break
-        levels.append(F.avg_pool2d(levels[-1], 4, 4, ceil_mode=True))
-    n = len(levels)
-    if n == 1:
-        return grad
-
-    shp = tuple(g.shape)
-    if state.shape != shp or len(state.open) != n:
-        state.reset()
-        state.shape = shp
-        state.open = [1.0 if k == n - 1 else 0.0 for k in range(n)]
-
-    state.step += 1
+    ms = _multiscale_gradient_raw(grad, max(0.0, min(1.0, float(adaptive))))
     st = max(0, int(step))
     H = max(8.0, float(horizon or 120))
-    # Auto-scale cascade proportionally to horizon (~8% of H, capped at 14 steps):
-    #   H = 40  -> warm_span = 3.2 steps (all 4 bands open by step ~4, 90% left for crisp multiscale!)
-    #   H = 200 -> warm_span = 14.0 steps (all 4 bands open by step ~14, 93% left for crisp multiscale!)
-    warm_span = max(2.0, min(14.0, 0.08 * H))
-    warm_fade = max(1.0, 0.28 * warm_span)
+    warm_span = max(3.0, min(16.0, 0.08 * H))
+    u = float(st) / warm_span
+    if u >= 1.0:
+        return ms
 
-    for k in range(n - 1, -1, -1):
-        idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
-        if k == n - 1:
-            gate = 1.0
-        else:
-            t0 = warm_span * (idx / float(n))
-            prog = max(0.0, min(1.0, (float(st) - t0) / warm_fade))
-            gate = 0.5 * (1.0 - math.cos(math.pi * prog))
-        state.open[k] = max(state.open[k], min(1.0, gate))
+    g = ms.float()
+    rms = g.square().mean().sqrt()
+    h, w = g.shape[-2], g.shape[-1]
+    cache_key = (h, w, g.device)
+    if getattr(state, "_r_key", None) != cache_key:
+        fy = torch.fft.fftfreq(h, device=g.device, dtype=torch.float32)[:, None]
+        fx = torch.fft.rfftfreq(w, device=g.device, dtype=torch.float32)[None, :]
+        state._r_grid = torch.sqrt(fx * fx + fy * fy)
+        state._r_key = cache_key
+    r = state._r_grid
 
-    adaptive = max(0.0, min(1.0, float(adaptive)))
-    all_open = all(o >= 0.999 for o in state.open)
+    # Smooth log-frequency sweep from global massing (0.012) -> Nyquist (0.50), with cosine ease
+    u_smooth = 0.5 * (1.0 - math.cos(math.pi * max(0.0, min(1.0, u))))
+    fc = 0.012 * ((0.50 / 0.012) ** u_smooth)
+    # Continuous 2nd-order Butterworth rolloff (zero ringing), smoothly blending to 1.0 as u -> 1
+    filt = 1.0 / (1.0 + (r / fc).pow(4))
+    # Ensure DC passes cleanly and the final 15% of the sweep blends seamlessly to exact 1.0
+    if u_smooth > 0.85:
+        t_end = (u_smooth - 0.85) / 0.15
+        filt = filt * (1.0 - t_end) + t_end
 
-    acc = None
-    for k in range(n - 1, -1, -1):
-        idx = (n - 1) - k
-        if acc is not None:
-            acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
-        gate = state.open[k]
-        if gate <= 1e-4:
-            continue
-        field = levels[k]
-        # During the opening cascade, apply per-band LR weighting; once all bands are open,
-        # run exact unmodified multiscale (raw crisp 1/1 detail, zero coarse bias or EMA blur).
-        bm = float(band_lrs[idx]) if (not all_open and band_lrs is not None and idx < len(band_lrs)) else 1.0
-        if k == 0:
-            contrib = field * (gate * bm)
-        else:
-            gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(4 ** k))
-            contrib = field * (gain * (0.75 ** k) * gate * bm)
-        acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
-    if acc is None:
-        return grad
-    acc.mul_(rms / acc.square().mean().sqrt().clamp_min(1e-20))
-    return acc.to(grad.dtype)
+    spec = torch.fft.rfft2(g, norm="ortho")
+    out = torch.fft.irfft2(spec * filt, s=(h, w), norm="ortho")
+    out.mul_(rms / out.square().mean().sqrt().clamp_min(1e-20))
+    return out.to(grad.dtype)
 
 
 def nesterov_update(p, g, m, v, lr, bc1, bc2_sqrt, beta1, beta2, eps, bounded, value_plane=False):
