@@ -61,20 +61,7 @@ _MS_COMPILED = None
 
 @torch.no_grad()
 def multiscale_gradient(grad, adaptive=0.0):
-    global _MS_COMPILED
     adaptive = max(0.0, min(1.0, float(adaptive)))
-    if not grad.is_cuda:
-        return _multiscale_gradient_raw(grad, adaptive)
-    if _MS_COMPILED is None:
-        try:
-            _MS_COMPILED = torch.compile(_multiscale_gradient_raw, dynamic=False)
-        except Exception:
-            _MS_COMPILED = _multiscale_gradient_raw
-    if _MS_COMPILED is not _multiscale_gradient_raw:
-        try:
-            return _MS_COMPILED(grad, adaptive)
-        except Exception:
-            _MS_COMPILED = _multiscale_gradient_raw
     return _multiscale_gradient_raw(grad, adaptive)
 
 
