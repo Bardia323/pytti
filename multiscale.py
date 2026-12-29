@@ -172,16 +172,14 @@ class SNRMultiscaleState:
 
 @torch.no_grad()
 def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band_lrs=None):
-    """Wiener-Sobolev-Nesterov multiscale gradient (`snr` v2).
+    """Auto-scaled Sequential Cascade -> Exact Multiscale optimizer (`snr`).
 
-    Combines:
-      1. Exact 4x-stride Sobolev pyramid (1/1, 1/4, 1/16, 1/64, 0.75**k, 4**k, _merge_scales).
-      2. Adaptive ~5% coarse-to-fine spectral warmup WITH per-band LR (`band_lrs`), automatically
-         accelerated when spatial coherence is already high (init_image / 3D motion).
-      3. Per-band pixel-wise Wiener / sign-agreement filtering against a fast 2-3 step EMA `m_k`:
-         boosts consistent true edges/details and damps oscillating stochastic cutout noise BEFORE
-         `_merge_scales` and PixelImage's discrete palette backward.
-      4. Gentle late-horizon coarse ease so 1/4 & 1/1 carve razor-sharp micro-detail without drift.
+    1. True 0.0-floor sequential cascade (`1/64` alone -> `+1/16` -> `+1/4` -> `+1/1`) auto-scaled
+       proportionally to `horizon` (e.g. ~4 steps on a 40-step run, ~12 steps on a 200-step run)
+       so global light/dark massing rearranges cleanly first regardless of step budget.
+    2. Once all 4 bands are open, runs exact full-bandwidth `multiscale` (raw crisp 1/1 fine detail,
+       0.75**k, 4**k, `_merge_scales` — zero EMA smoothing on 1/1) with full per-band / adaptive LR
+       compatibility.
     """
     g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
     rms = g.square().mean().sqrt()
@@ -195,25 +193,19 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
         return grad
 
     shp = tuple(g.shape)
-    if state.shape != shp or len(state.m) != n:
+    if state.shape != shp or len(state.open) != n:
         state.reset()
         state.shape = shp
-        state.m = [torch.zeros_like(lvl) for lvl in levels]
-        state.v = [0] * n          # per-band active step count (EMA starts only when band enters!)
         state.open = [1.0 if k == n - 1 else 0.0 for k in range(n)]
-        state.snr = [1.0 if k == n - 1 else 0.0 for k in range(n)]
 
     state.step += 1
     st = max(0, int(step))
-    H = max(16.0, float(horizon or 120))
-    # True 0.0-floor sequential cascade over the opening ~6% window (1/64 alone -> +1/16 -> +1/4 -> +1/1):
-    # each band stays at 0.0 until its turn so coarse genuinely rearranges global brightness/layout first!
-    warm_span = max(8.0, min(16.0, 0.06 * H))
-    warm_fade = max(2.0, 0.28 * warm_span)
-
-    # Fast band-specific EMAs: coarse = responsive (0.35), fine = slightly steadier (0.60) to kill cutout jitter
-    betas = [0.60, 0.52, 0.44, 0.35]
-    filtered = [None] * n
+    H = max(8.0, float(horizon or 120))
+    # Auto-scale cascade proportionally to horizon (~8% of H, capped at 14 steps):
+    #   H = 40  -> warm_span = 3.2 steps (all 4 bands open by step ~4, 90% left for crisp multiscale!)
+    #   H = 200 -> warm_span = 14.0 steps (all 4 bands open by step ~14, 93% left for crisp multiscale!)
+    warm_span = max(2.0, min(14.0, 0.08 * H))
+    warm_fade = max(1.0, 0.28 * warm_span)
 
     for k in range(n - 1, -1, -1):
         idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
@@ -224,36 +216,9 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
             prog = max(0.0, min(1.0, (float(st) - t0) / warm_fade))
             gate = 0.5 * (1.0 - math.cos(math.pi * prog))
         state.open[k] = max(state.open[k], min(1.0, gate))
-        if state.open[k] <= 1e-4:
-            continue
-
-        field = levels[k]
-        b = betas[min(k, len(betas) - 1)]
-        state.v[k] += 1
-        tk = state.v[k]
-        bc = 1.0 - (b ** tk)
-
-        # Start each band's Wiener EMA cleanly on the step it actually enters
-        m_prev = state.m[k]
-        if tk == 1:
-            m_prev.copy_(field)
-            clean = field
-            state.snr[k] = 0.5
-        else:
-            m_hat = m_prev / (1.0 - (b ** (tk - 1)))
-            dot = (field * m_hat).sum(dim=1, keepdim=True)
-            denom = (field.square().sum(dim=1, keepdim=True) * m_hat.square().sum(dim=1, keepdim=True)).sqrt().clamp_min(1e-24)
-            agree = (dot / denom).clamp(-1.0, 1.0)
-            state.snr[k] = max(0.0, min(1.0, float((0.5 * (agree + 1.0)).mean().item())))
-            m_prev.mul_(b).add_(field, alpha=1.0 - b)
-            m_new = m_prev / bc
-            w_cur = 0.35 + 0.55 * (0.5 * (agree + 1.0))
-            clean = torch.lerp(m_new, field, w_cur) * (1.0 + 0.15 * agree.clamp_min(0.0))
-
-        filtered[k] = clean
 
     adaptive = max(0.0, min(1.0, float(adaptive)))
-    late = max(0.0, min(1.0, (float(st) / H - 0.55) / 0.45))
+    all_open = all(o >= 0.999 for o in state.open)
 
     acc = None
     for k in range(n - 1, -1, -1):
@@ -261,16 +226,17 @@ def multiscale_gradient_snr(grad, state, adaptive=0.0, step=0, horizon=120, band
         if acc is not None:
             acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
         gate = state.open[k]
-        if gate <= 1e-4 or filtered[k] is None:
+        if gate <= 1e-4:
             continue
-        field = filtered[k]
-        bm = float(band_lrs[idx]) if (band_lrs is not None and idx < len(band_lrs)) else 1.0
+        field = levels[k]
+        # During the opening cascade, apply per-band LR weighting; once all bands are open,
+        # run exact unmodified multiscale (raw crisp 1/1 detail, zero coarse bias or EMA blur).
+        bm = float(band_lrs[idx]) if (not all_open and band_lrs is not None and idx < len(band_lrs)) else 1.0
         if k == 0:
             contrib = field * (gate * bm)
         else:
-            pocket = 1.0 - (0.28 * (k / float(max(1, n - 1)))) * late if k >= 2 else 1.0
             gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(4 ** k))
-            contrib = field * (gain * (0.75 ** k) * gate * bm * pocket)
+            contrib = field * (gain * (0.75 ** k) * gate * bm)
         acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
     if acc is None:
         return grad
