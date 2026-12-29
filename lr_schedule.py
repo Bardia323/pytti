@@ -193,7 +193,7 @@ def compute_fuzzy_band_lrs(
 
         m = max(lo, min(hi, float(m)))
         band_lrs.append(m)
-        w = enter * (0.58 ** k)
+        w = enter * (0.75 ** k)
         if w > 1e-6:
             w_sum += w
             wm_sum += w * m

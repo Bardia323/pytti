@@ -79,23 +79,23 @@ def multiscale_gradient(grad, adaptive=0.0):
 
 
 def fuzzy_num_bands(h, w):
-    """Exact number of RGB octave bands used by multiscale_gradient_fuzzy for shape (h, w)."""
+    """Exact number of 4x-stride RGB bands used by multiscale_gradient_fuzzy for shape (h, w)."""
     n = 1
     ch, cw = int(h), int(w)
-    for _ in range(4):
+    for _ in range(3):
         if min(ch, cw) < 16:
             break
-        ch = (ch + 1) // 2
-        cw = (cw + 1) // 2
+        ch = (ch + 3) // 4
+        cw = (cw + 3) // 4
         n += 1
     return n
 
 
 def fuzzy_band_schedule(idx, n, step, horizon, overlap=0.5):
-    """Return (t0, enter) for octave `idx` (0 = coarsest .. n-1 = finest).
+    """Return (t0, enter) for band `idx` (0 = coarsest .. n-1 = finest).
 
     overlap in [0, 1]:
-      - 1.0 (100%): all octaves run together from step 0 (t0 = 0, enter = 1.0).
+      - 1.0 (100%): all bands run together from step 0 (identical to multiscale).
       - 0.5 (50%, default): layered-music staggered overlap (span = 0.35 * H).
       - 0.0 (0%): sequential coarse -> fine entrances with minimal temporal overlap.
     """
@@ -115,21 +115,20 @@ def fuzzy_band_schedule(idx, n, step, horizon, overlap=0.5):
 
 @torch.no_grad()
 def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=None, overlap=0.5):
-    """Layered-music RGB multiscale gradient with auto-scaled entrance horizon.
+    """Layered-music fuzzy multiscale gradient using multiscale's exact 4x-stride pyramid.
 
-    Coarsest octave enters at step 0, each finer octave fades in smoothly over overlapping
-    windows auto-scaled to `horizon` and controlled by `overlap` in [0, 1] (0 = sequential
-    coarse->fine, 0.5 = layered-music overlap, 1.0 = all octaves simultaneously from step 0).
-    When `band_lrs` is provided (length n, coarse -> fine), each frequency band is weighted
-    by its own LR schedule multiplier from [floor_mult, peak_mult].
+    Uses the exact same crisp 4x-stride RGB pyramid as `multiscale_gradient` (1/1, 1/4, 1/16,
+    1/64 with 0.75**k weights, 4**k gain cap, and `_merge_scales` — no blurry 1/2 level),
+    adding staggered coarse-to-fine entrances (`overlap`) and per-band LR annealing (`band_lrs`)
+    for fast early convergence with full multiscale fine detail.
     """
     g = torch.nan_to_num(grad.float(), nan=0., posinf=0., neginf=0.)
     rms = g.square().mean().sqrt()
     levels = [g]
-    for _ in range(4):
+    for _ in range(3):
         if min(levels[-1].shape[-2:]) < 16:
             break
-        levels.append(F.avg_pool2d(levels[-1], 2, 2, ceil_mode=True))
+        levels.append(F.avg_pool2d(levels[-1], 4, 4, ceil_mode=True))
     n = len(levels)
     if n == 1:
         return grad
@@ -137,24 +136,19 @@ def multiscale_gradient_fuzzy(grad, adaptive=0.0, step=0, horizon=120, band_lrs=
     st = max(0, int(step))
     acc = None
     for k in range(n - 1, -1, -1):
-        idx = (n - 1) - k  # 0 = coarsest, n-1 = finest
+        idx = (n - 1) - k  # 0 = coarsest, n-1 = finest (1/1)
         _, enter = fuzzy_band_schedule(idx, n, st, horizon, overlap=overlap)
         if acc is not None:
             acc = F.interpolate(acc, size=levels[k].shape[-2:], mode='bilinear', align_corners=False)
         if enter <= 1e-6:
             continue
         bm = float(band_lrs[idx]) if (band_lrs is not None and idx < len(band_lrs)) else 1.0
-        # Balance 2x-stride octaves so coarse bands never drown out 1/1 fine detail (0.58**k),
-        # and gently ease coarse octaves into the pocket during late refinement so 1/1 & 1/2 stay razor-sharp.
-        base_w = 0.58 ** k
-        if k > 0:
-            H = max(16.0, float(horizon or 120))
-            late = max(0.0, min(1.0, (float(st) / H - 0.35) / 0.65))
-            pocket = 1.0 - (0.35 * (k / float(max(1, n - 1)))) * late
-            base_w *= pocket
         field = levels[k]
-        gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(2 ** k))
-        contrib = field * (gain * base_w * enter * bm)
+        if k == 0:
+            contrib = field * (enter * bm)
+        else:
+            gain = (rms / field.square().mean().sqrt().clamp_min(1e-20)).clamp_max(float(4 ** k))
+            contrib = field * (gain * (0.75 ** k) * enter * bm)
         acc = contrib if acc is None else _merge_scales(contrib, acc, adaptive)
     if acc is None:
         return grad
